@@ -1,1 +1,69 @@
-# face-recognition
+# Face Match
+
+Checks whether two faces are the same person: two photos, or a photo and the live camera. It is plain HTML, CSS and JavaScript, and runs entirely on your device with no server, installation or internet connection.
+
+## Use it
+
+1. Download the whole folder, including `assets/` (about 125 MB, mostly the recognition models).
+2. Double-click `index.html`. Use a current version of Chrome or Edge.
+3. Wait a few seconds for "Ready", then add your photos or start the camera.
+
+If a photo has several faces, click the one you want. The browser asks for permission each time you use the camera.
+
+## Privacy
+
+- The page's security policy (`Content-Security-Policy` in `index.html`) tells the browser to block every network connection, so photos cannot leave the device even if there were a bug in the code.
+- Nothing is written to disk. Closing the page discards everything.
+
+## How it decides
+
+1. **Find the face**: SCRFD-10GF detector, which also locates the eyes, nose and mouth.
+2. **Line it up**: rotate and scale the face to a standard position.
+3. **Describe it**: an ArcFace ResNet-50 trained on WebFace600K turns the face, and its mirror image, into 512 numbers.
+4. **Compare**: the cosine similarity of the two descriptions is the score, shown out of 100. It is not a percentage chance.
+
+With the camera, up to eight recent frames are combined, and blurry, dark or turned-away frames are skipped. A liveness model also checks that the camera sees a person rather than a printed photo or a screen.
+
+It uses the graphics card (WebGPU) when there is one and the processor otherwise. At start-up it runs a known input through the models and refuses to use a graphics card that gives wrong answers.
+
+## Accuracy
+
+Measured with this app's own code and model files on [LFW](http://vis-www.cs.umass.edu/lfw/), the standard benchmark of news photos:
+
+- **99.85%** correct on the official 6,000-pair test (the model's authors report 99.83%). A face was found in all 7,701 photos.
+- The settings, using every possible pair of those photos (29.6 million of different people, 8,101 of the same person):
+
+| Strictness | Match from | Different people wrongly matched | Same person not matched |
+| --- | --- | --- | --- |
+| Lenient | 25 | about 1 in 7,000 pairs | 0.2% |
+| Balanced (default) | 32 | about 1 in 110,000 pairs | 0.4% |
+| Strict | 42 | about 1 in 760,000 pairs | 1.2% |
+
+Scores up to 10 points below the match line are shown as "Unclear" instead of "Different people".
+
+Expect worse results with blurry, very small, side-on or decades-old photos. False matches are also more likely between people of the same sex, age group and ethnicity than between the random pairs counted here. Some of the counted errors are mistakes in LFW itself, such as one person listed under two names.
+
+## Limits
+
+- **A match is evidence, not proof.** Identical twins, close relatives and lookalikes can match. Have a person review any result that affects someone.
+- **Accuracy varies between groups of people.** The model's authors report lower accuracy on East Asian faces (75% of true matches found at a very strict setting) than on Caucasian (95%), South Asian (93%) or African (90%) faces.
+- **The liveness check deters casual cheating only.** It can be fooled, for example by a video fed in through a virtual camera, and it can wrongly reject real people in poor light. Do not use it on its own to protect anything valuable.
+- **Face data is legally sensitive** in many places (GDPR, Illinois BIPA and others). Get consent.
+
+## Licences
+
+- **The models are for non-commercial research use only.** They come from [InsightFace](https://github.com/deepinsight/insightface); for commercial use, contact them for a licence at recognition-oss-pack@insightface.ai, or swap in models you have the rights to.
+- ONNX Runtime Web is under the MIT licence, © Microsoft.
+
+## For developers
+
+| Path | What it does |
+| --- | --- |
+| `js/core.js` | Alignment, detector decoding and scoring; pure functions |
+| `js/engine.js` | Runs the models in a Web Worker |
+| `js/decision.js` | Thresholds, verdicts and photo-quality rules |
+| `js/app.js` | The page |
+| `assets/` | Models and runtime, packed as scripts because `file://` pages cannot `fetch` |
+| `tools/` | Development only: rebuilds `assets/` and reruns the accuracy test |
+
+To rebuild the assets, download `buffalo_l.zip` and `liveness.onnx` from InsightFace's GitHub releases and run `tools/shrink-models.py`, `tools/pack-assets.js` and `tools/make-selftest.js`. Each file explains its arguments.

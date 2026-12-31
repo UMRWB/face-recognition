@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The browser itself blocks every network request this page could make. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file: blob: 'wasm-unsafe-eval'; style-src 'self' file:; worker-src blob:; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>Face Match</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231f4f46'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='2.5'%3E%3Ccircle cx='12.5' cy='16' r='6.5'/%3E%3Ccircle cx='19.5' cy='16' r='6.5'/%3E%3C/g%3E%3C/svg%3E">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<header class="top">
+  <h1>Face Match</h1>
+  <p class="engine" id="engine" role="status"><span id="engine-text">Starting…</span><progress id="engine-progress" max="1" value="0"></progress></p>
+</header>
+
+<main>
+  <div class="bar">
+    <div class="tabs" role="tablist" aria-label="What to compare">
+      <button role="tab" id="tab-photos" aria-controls="panel-photos" aria-selected="true">Two photos</button>
+      <button role="tab" id="tab-camera" aria-controls="panel-camera" aria-selected="false" tabindex="-1">Photo and camera</button>
+    </div>
+    <label class="field">Strictness
+      <select id="strictness"></select>
+    </label>
+  </div>
+
+  <section role="tabpanel" id="panel-photos" aria-labelledby="tab-photos">
+    <div class="pair">
+      <div class="slot" data-slot="a" data-title="First photo"></div>
+      <div class="slot" data-slot="b" data-title="Second photo"></div>
+    </div>
+    <div class="result" id="result-photos" aria-live="polite"></div>
+  </section>
+
+  <section role="tabpanel" id="panel-camera" aria-labelledby="tab-camera" hidden>
+    <div class="pair">
+      <div class="slot" data-slot="ref" data-title="Reference photo"></div>
+      <div class="cam">
+        <div class="slot-head"><h2>Camera</h2><button class="quiet" id="cam-stop" hidden>Stop camera</button></div>
+        <div class="stage" id="cam-stage">
+          <video id="video" playsinline muted hidden></video>
+          <canvas class="overlay" id="cam-overlay" hidden></canvas>
+          <div class="empty" id="cam-empty">
+            <button class="primary" id="cam-start">Start camera</button>
+            <p id="cam-message">Video is checked on this device and never saved.</p>
+          </div>
+        </div>
+        <p class="note" id="cam-note"></p>
+        <div class="cam-options">
+          <label class="check"><input type="checkbox" id="live-check" checked> Require a live person, not a photo or screen</label>
+          <label class="field" id="cam-pick" hidden>Camera <select id="cam-device"></select></label>
+        </div>
+      </div>
+    </div>
+    <div class="result" id="result-camera" aria-live="polite"></div>
+  </section>
+</main>
+
+<footer>
+  <p>Everything runs on this device. Photos, video and results are never uploaded or stored, and are gone when you close the page.</p>
+  <p>A score is evidence, not proof. Have a person review any result that affects someone, and get consent before checking a face.</p>
+</footer>
+
+<template id="slot-template">
+  <div class="slot-head"><h2></h2><button class="quiet" data-act="clear" hidden>Remove</button></div>
+  <div class="stage" data-act="stage">
+    <canvas class="photo" hidden></canvas>
+    <div class="faces"></div>
+    <label class="empty">
+      <input type="file" accept="image/*">
+      <span class="primary">Choose photo</span>
+      <span>or drop one here</span>
+    </label>
+  </div>
+  <p class="note"></p>
+</template>
+
+<script src="js/core.js"></script>
+<script src="js/assets.js"></script>
+<script src="js/engine.js"></script>
+<script src="js/decision.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
