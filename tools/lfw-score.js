@@ -31,6 +31,7 @@ const pairs = fs.readFileSync(pairsFile, 'utf8').trim().split('\n').slice(1).map
   const p = l.trim().split('\t');
   return p.length === 3 ? [file(p[0], p[1]), file(p[0], p[2]), 1] : [file(p[0], p[1]), file(p[2], p[3]), 0];
 });
+let official;
 for (const [label, set] of [['single view', plain], ['with mirrored view', pooled]]) {
   const scores = pairs.map(([x, y]) => (set.has(x) && set.has(y) ? core.cosine(set.get(x), set.get(y)) : -1));
   const folds = [];
@@ -48,6 +49,7 @@ for (const [label, set] of [['single view', plain], ['with mirrored view', poole
   const mean = folds.reduce((a, b) => a + b) / 10;
   console.log(`LFW 10-fold accuracy, ${label}: ${(mean * 100).toFixed(2)}%`);
   if (set === pooled) {
+    official = pairs.map((p, i) => [p[2], scores[i]]);
     for (const t of [0.2, 0.25, 0.3, 0.35, 0.4]) {
       const miss = pairs.filter((p, i) => p[2] && scores[i] < t).length, wrong = pairs.filter((p, i) => !p[2] && scores[i] >= t).length;
       console.log(`  threshold ${t}: ${wrong} of 3000 different-person pairs accepted, ${miss} of 3000 same-person pairs missed`);
@@ -69,8 +71,10 @@ for (let i = 0; i < vecs.length; i++) {
 const sum = (h) => h.reduce((a, b) => a + b);
 const tail = (h, t) => { let n = 0; for (let b = Math.round((t + 1) / 2 * BINS); b < BINS; b++) n += h[b]; return n; };
 const nd = sum(diff), ns = sum(same);
+const { levels } = new Function(`${fs.readFileSync(require.resolve('../js/decision.js'), 'utf8')}; return FaceDecision;`)();
 console.log(`\nAll pairs: ${nd} different-person, ${ns} same-person`);
 for (let t = 0.1; t < 0.56; t += 0.05) console.log(`  ${t.toFixed(2)}: false match ${(tail(diff, t) / nd).toExponential(2)} (${tail(diff, t)}), missed ${(100 - tail(same, t) / ns * 100).toFixed(2)}%`);
+for (const [k, { threshold: t }] of Object.entries(levels)) console.log(`  ${k} (${t}): 1 false match in ${Math.round(nd / tail(diff, t))}, missed ${(100 - tail(same, t) / ns * 100).toFixed(2)}%, official pairs missed ${official.filter(([m, v]) => m && v < t).length}, accepted ${official.filter(([m, v]) => !m && v >= t).length}`);
 console.log('highest-scoring different-person pairs:', top.sort((a, b) => b[0] - a[0]).length); top.slice(0, 25).forEach((t) => console.log('  ', t.join('  ')));
 const q = (k, p) => quality.map((r) => r[k]).sort((a, b) => a - b)[Math.floor(p * quality.length)].toFixed(2);
 for (const k of ['eyeDistance', 'turn', 'brightness', 'sharpness']) console.log(`${k}: 1% ${q(k, 0.01)}, 5% ${q(k, 0.05)}, median ${q(k, 0.5)}, 95% ${q(k, 0.95)}, 99% ${q(k, 0.99)}`);

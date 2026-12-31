@@ -13,8 +13,10 @@ const FaceDecision = {
     strict: { label: 'Strict: fewer false matches', threshold: 0.42 },
   },
 
-  // [score, share of different-person pairs scoring at least that]
-  falseMatch: [[0.10, 5e-2], [0.15, 1e-2], [0.20, 1e-3], [0.25, 1e-4], [0.30, 1e-5], [0.35, 1e-6]],
+  // [score, share of 29.6 million different-person LFW pairs scoring at least that].
+  // It stops at 0.35: above that, the few remaining pairs are mostly one person
+  // listed under two names, so the data cannot support a rarer claim.
+  falseMatch: [[0.10, 5.18e-2], [0.15, 8.56e-3], [0.20, 1.16e-3], [0.25, 1.45e-4], [0.30, 1.90e-5], [0.35, 3.04e-6]],
 
   judge(score, threshold, poorPhoto) {
     const caution = poorPhoto ? ' Photo quality is limited, so try a clearer one to be sure.' : '';
@@ -27,16 +29,16 @@ const FaceDecision = {
     return { kind: 'no', title: 'Different people', detail: `The two faces do not match.${caution}` };
   },
 
-  /** How often two different people score this high, in words. */
+  /** How often two unrelated people score this high, in words. */
   rarity(score) {
     const table = this.falseMatch;
     if (score < table[0][0]) return 'A score this low is typical of two different people.';
     const last = table[table.length - 1];
-    if (score >= last[0]) return `Fewer than 1 in ${this.round(1 / last[1])} pairs of different people score this high.`;
+    if (score >= last[0]) return `Fewer than 1 in ${this.round(1 / last[1])} pairs of unrelated people score this high.`;
     const i = table.findIndex(([s]) => s > score) - 1;
     const [s0, r0] = table[i], [s1, r1] = table[i + 1];
     const rate = Math.exp(Math.log(r0) + (Math.log(r1) - Math.log(r0)) * (score - s0) / (s1 - s0));
-    return `About 1 in ${this.round(1 / rate)} pairs of different people score this high.`;
+    return `About 1 in ${this.round(1 / rate)} pairs of unrelated people score this high.`;
   },
 
   round(n) {

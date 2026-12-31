@@ -28,9 +28,20 @@ It uses the graphics card (WebGPU) when there is one and the processor otherwise
 
 ## Accuracy
 
-The model's authors report 99.83% on the standard LFW test for the recogniser used here.
+Measured with this app's own code and model files on [LFW](http://vis-www.cs.umass.edu/lfw/), the standard benchmark of news photos:
 
-This app's own pipeline is still being measured on LFW. Until that is done, the match thresholds and the "1 in N" figures in `js/decision.js` are provisional.
+- **99.85%** correct on the official 6,000-pair test (the model's authors report 99.83%). A face was found in all 7,701 photos.
+- The settings, using every possible pair of those photos (29.6 million of different people, 8,101 of the same person):
+
+| Strictness | Match from | Different people wrongly matched | Same person not matched |
+| --- | --- | --- | --- |
+| Lenient | 25 | about 1 in 7,000 pairs | 0.2% |
+| Balanced (default) | 32 | about 1 in 110,000 pairs | 0.4% |
+| Strict | 42 | about 1 in 760,000 pairs | 1.2% |
+
+Scores up to 10 points below the match line are shown as "Unclear" instead of "Different people".
+
+Expect worse results with blurry, very small, side-on or decades-old photos. False matches are also more likely between people of the same sex, age group and ethnicity than between the random pairs counted here. Some of the counted errors are mistakes in LFW itself, such as one person listed under two names.
 
 ## Limits
 
