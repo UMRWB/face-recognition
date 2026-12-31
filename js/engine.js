@@ -63,7 +63,13 @@ function FaceWorkerMain(core) {
     detector = await open('detector.onnx', provider);
     recogniser = await open('recogniser.onnx', provider);
     liveness = await open('liveness.onnx', 'wasm');
-    await selfTest(expected);
+    await selfTest(expected); // the first run also compiles the GPU programs, so time a second one
+    if (target === 'gpu') {
+      const began = performance.now();
+      await selfTest(expected);
+      const took = performance.now() - began;
+      if (took > 1500) throw new Error(`too slow (${Math.round(took)} ms)`);
+    }
   }
 
   /** Try each detector scale in turn until one finds a face. */
