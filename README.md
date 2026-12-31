@@ -8,7 +8,7 @@ Checks whether two faces are the same person: two photos, or a photo and the liv
 2. Double-click `index.html`. Use a current version of Chrome or Edge.
 3. Wait a few seconds for "Ready", then add your photos or start the camera.
 
-If a photo has several faces, click the one you want. The browser asks for permission each time you use the camera.
+If a photo has several faces, the app compares them all and uses the most similar one; click a face to choose it yourself. If both photos have several, it finds the closest pair. A crowd takes longer: roughly half a second per face without a graphics card. The browser asks for permission each time you use the camera.
 
 ## Privacy
 
@@ -38,6 +38,8 @@ Measured with this app's own code and model files on [LFW](http://vis-www.cs.uma
 | Lenient | 25 | about 1 in 7,000 pairs | 0.2% |
 | Balanced (default) | 32 | about 1 in 110,000 pairs | 0.4% |
 | Strict | 42 | about 1 in 760,000 pairs | 1.2% |
+
+These are the odds for one comparison. Searching a photo of 20 people gives chance 20 tries, so false matches become about 20 times likelier; the "1 in N" line in the app allows for this. Use Strict for large groups.
 
 Scores up to 10 points below the match line are shown as "Unclear" instead of "Different people".
 
