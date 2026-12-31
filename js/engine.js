@@ -86,6 +86,15 @@ function FaceWorkerMain(core) {
   // [detector input size, size of the image within it]. Tight close-ups are only
   // found when shrunk with room around them; tiny faces need the largest input.
   const PHOTO_SCALES = [[640, 640], [320, 192], [1280, 1280]];
+
+  /** Every face in a photo. Group shots get a second, finer look for small faces. */
+  async function detectAll(image) {
+    const faces = await detect(image, PHOTO_SCALES);
+    const long = Math.max(image.width, image.height);
+    const biggest = Math.max(0, ...faces.map((f) => f.box[3] - f.box[1]));
+    if (!faces.length || long <= 640 || (faces.length === 1 && biggest > long * 0.2)) return faces;
+    return core.nms([...faces, ...await detect(image, [[1280, 1280]])], 0.4);
+  }
   const cameraScales = () => (backend === 'gpu' ? [[640, 640], [320, 192]] : [[320, 320], [320, 192]]);
 
   const embed = async (crop, mirror) => core.normalise(await runRecogniser(core.toPlanar(crop, 127.5, 127.5, mirror)));
@@ -95,7 +104,7 @@ function FaceWorkerMain(core) {
 
     async photo({ slot, image }) {
       delete slots[slot];
-      const faces = await detect(image, PHOTO_SCALES);
+      const faces = await detectAll(image);
       const out = [];
       for (const f of faces) {
         const crop = core.alignForRecognition(image, f.landmarks);
@@ -108,11 +117,18 @@ function FaceWorkerMain(core) {
       };
     },
 
-    /** Template of one face found by `photo`: the face and its mirror image, pooled. */
+    /**
+     * Template of one face found by `photo`: the face and its mirror image, pooled.
+     * In a crowd the mirror image is skipped: half the wait, nearly the same accuracy.
+     */
     async template({ slot, index }) {
       const face = slots[slot] && slots[slot][index];
       if (!face) throw new Error('That face is no longer available.');
-      if (!face.template) face.template = core.pool([await embed(face.crop, false), await embed(face.crop, true)]);
+      if (!face.template) {
+        const views = [await embed(face.crop, false)];
+        if (slots[slot].length <= 8) views.push(await embed(face.crop, true));
+        face.template = core.pool(views);
+      }
       return face.template;
     },
 

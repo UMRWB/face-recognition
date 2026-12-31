@@ -29,7 +29,7 @@ function showWaiting(el, text) {
   el.replaceChildren(Object.assign(document.createElement('p'), { textContent: text }));
 }
 
-function showResult(el, { kind, title, detail, score }) {
+function showResult(el, { kind, title, detail, score, comparisons }) {
   const make = (tag, cls, text) => Object.assign(document.createElement(tag), { className: cls, textContent: text || '' });
   const shown = (v) => Math.round(Math.max(0, Math.min(1, v)) * 100);
   const words = make('div', '');
@@ -44,7 +44,7 @@ function showResult(el, { kind, title, detail, score }) {
   mark.style.left = `${shown(threshold())}%`;
   mark.append(make('span', '', `match from ${shown(threshold())}`));
   scale.append(fill, mark);
-  meter.append(row, scale, make('p', 'detail', FaceDecision.rarity(score)));
+  meter.append(row, scale, make('p', 'detail', FaceDecision.rarity(score, comparisons)));
   el.className = `result ${kind}`;
   el.dataset.score = score.toFixed(4);
   el.replaceChildren(words, meter);
@@ -58,16 +58,18 @@ class PhotoSlot {
     this.name = el.dataset.slot;
     this.onChange = onChange;
     this.version = 0;
-    this.template = null;
-    this.problems = [];
+    this.faces = null;
+    this.picked = null; // index of a face the user clicked; null = choose automatically
+    this.opening = false;
     el.append($('slot-template').content.cloneNode(true));
     const q = (s) => el.querySelector(s);
     this.canvas = q('canvas'); this.facesEl = q('.faces'); this.note = q('.note');
-    this.empty = q('label.empty'); this.clearButton = q('[data-act=clear]');
+    this.empty = q('label.empty'); this.clearButton = q('[data-act=clear]'); this.autoButton = q('[data-act=auto]');
     q('h2').textContent = el.dataset.title;
     const input = q('input'), stage = q('.stage');
     input.setAttribute('aria-label', `Choose ${el.dataset.title.toLowerCase()}`);
     input.onchange = () => { if (input.files[0]) this.load(input.files[0]); input.value = ''; };
+    this.autoButton.onclick = () => this.pick(null);
     this.clearButton.onclick = () => { this.clear(); input.focus(); };
     stage.ondragover = (e) => { e.preventDefault(); stage.classList.add('over'); };
     stage.ondragleave = () => stage.classList.remove('over');
@@ -84,10 +86,10 @@ class PhotoSlot {
 
   clear() {
     this.version++;
-    this.template = null; this.faces = null; this.problems = []; this.busy = false;
+    this.faces = null; this.picked = null; this.opening = false;
     this.canvas.hidden = true; this.canvas.width = this.canvas.height = 1;
     this.facesEl.replaceChildren();
-    this.empty.hidden = false; this.clearButton.hidden = true;
+    this.empty.hidden = false; this.clearButton.hidden = this.autoButton.hidden = true;
     this.say('');
     this.onChange();
   }
@@ -96,7 +98,7 @@ class PhotoSlot {
     this.clear();
     const version = this.version;
     const current = () => version === this.version;
-    this.busy = true;
+    this.opening = true;
     this.onChange();
     try {
       let bitmap;
@@ -121,11 +123,16 @@ class PhotoSlot {
       if (!current()) return;
       if (found.main < 0) throw new Error('No face found. Use a photo where the face is clearly visible.');
       this.faces = found.faces;
+      this.main = found.main;
+      this.opening = false;
       this.drawFaces();
-      await this.select(found.main);
+      this.pick(null);
+      await this.readFaces(version);
     } catch (e) {
       if (!current()) return;
-      this.busy = false;
+      this.opening = false;
+      this.faces = null;
+      this.facesEl.replaceChildren();
       this.say(e.message, true);
       this.onChange();
     }
@@ -136,7 +143,7 @@ class PhotoSlot {
       const b = document.createElement('button');
       b.className = 'face';
       b.setAttribute('aria-label', `Use face ${i + 1} of ${this.faces.length}`);
-      b.onclick = () => { if (i !== this.selected) this.select(i); };
+      b.onclick = () => this.pick(i);
       return b;
     }));
     this.placeFaces();
@@ -155,29 +162,65 @@ class PhotoSlot {
     });
   }
 
-  async select(index) {
-    const version = this.version;
-    this.selected = index;
-    this.template = null;
-    this.busy = true;
-    [...this.facesEl.children].forEach((b, i) => b.setAttribute('aria-pressed', i === index));
-    this.say('Reading the face…');
-    this.onChange();
-    const current = () => version === this.version && index === this.selected;
-    try {
-      const template = await engine.template(this.name, index);
-      if (!current()) return;
-      this.template = template;
-      this.problems = FaceDecision.problems(this.faces[index].quality);
-      const many = this.faces.length > 1 ? `${this.faces.length} faces found. Click another to use it instead. ` : '';
-      this.say(many + (this.problems.length ? `This face is ${this.problems.join(' and ')}, so the score is less reliable.` : many ? '' : 'Face found, good quality.'));
-    } catch (e) {
-      if (!current()) return;
-      this.say(e.message, true);
-    }
-    this.busy = false;
+  /** Faces that may be compared: the one the user clicked, or all of them. */
+  get candidates() { return this.picked === null ? this.faces : [this.faces[this.picked]]; }
+  get reading() { return !!this.faces && this.candidates.some((f) => !f.template); }
+  get busy() { return this.opening || this.reading; }
+  get usable() { return !!this.faces && !this.busy; }
+  get problems() { return FaceDecision.problems(this.faces[this.selected].quality); }
+
+  /** Fix the face by hand, or hand the choice back with null. */
+  pick(index) {
+    this.picked = index;
+    this.highlight(index ?? this.main);
     this.onChange();
   }
+
+  highlight(index) {
+    this.selected = index;
+    [...this.facesEl.children].forEach((b, i) => b.setAttribute('aria-pressed', i === index));
+    this.autoButton.hidden = this.picked === null;
+    this.describe();
+  }
+
+  /** Turn every face into a template, the clicked or most prominent one first. */
+  async readFaces(version) {
+    const { faces } = this;
+    for (;;) {
+      const next = [this.picked, this.main, ...faces.keys()].find((i) => i !== null && !faces[i].template);
+      if (next === undefined) return;
+      const template = await engine.template(this.name, next);
+      if (version !== this.version) return;
+      const wasBusy = this.busy;
+      faces[next].template = template;
+      this.describe();
+      if (wasBusy && !this.busy) this.onChange();
+    }
+  }
+
+  describe(matched) {
+    const n = this.faces.length;
+    if (this.reading) {
+      const done = this.faces.filter((f) => f.template).length;
+      return this.say(n > 1 && this.picked === null ? `Reading ${n} faces… ${done} done` : 'Reading the face…');
+    }
+    const poor = this.problems.length ? `This face is ${this.problems.join(' and ')}, so the score is less reliable.` : '';
+    if (n === 1) return this.say(poor || 'Face found, good quality.');
+    const how = this.picked !== null ? 'Using the one you chose.'
+      : matched ? 'Using the most similar one. Click another to use it instead.'
+        : 'The most similar one will be picked for you, or click one.';
+    this.say(`${n} faces found. ${how} ${poor}`.trim());
+  }
+}
+
+/** Most similar pair among two lists of { template }: { score, i, j, comparisons }. */
+function closest(xs, ys) {
+  let best = { score: -Infinity };
+  xs.forEach((x, i) => ys.forEach((y, j) => {
+    const score = cosine(x.template, y.template);
+    if (score > best.score) best = { score, i, j };
+  }));
+  return { ...best, comparisons: xs.length * ys.length };
 }
 
 /* ---------- two photos ---------- */
@@ -187,9 +230,21 @@ function showPhotos() {
   if (!a || !b) return;
   delete el.dataset.score;
   if (a.busy || b.busy) return showWaiting(el, 'Working…');
-  if (!a.template || !b.template) return showWaiting(el, 'Add two photos to compare the faces in them.');
-  const score = cosine(a.template, b.template);
-  showResult(el, { score, ...FaceDecision.judge(score, threshold(), a.problems.length + b.problems.length > 0) });
+  if (!a.usable || !b.usable) {
+    for (const s of [a, b]) if (s.usable) s.highlight(s.picked ?? s.main);
+    return showWaiting(el, 'Add two photos to compare the faces in them.');
+  }
+  const best = closest(a.candidates, b.candidates);
+  use(a, best.i);
+  use(b, best.j);
+  const poor = a.problems.length + b.problems.length > 0;
+  const counts = [a.candidates.length, b.candidates.length];
+  showResult(el, { score: best.score, comparisons: best.comparisons, ...FaceDecision.judge(best.score, threshold(), poor, counts) });
+}
+/** Show which of a slot's candidate faces was used. */
+function use(slot, candidate) {
+  slot.highlight(slot.picked ?? candidate);
+  slot.describe(true);
 }
 function cosine(x, y) { let s = 0; for (let i = 0; i < x.length; i++) s += x[i] * y[i]; return s; }
 
@@ -332,12 +387,14 @@ const camera = {
     const el = $('result-camera'), ref = slots.ref, t = this.track;
     delete el.dataset.score;
     if (ref?.busy) return showWaiting(el, 'Working…');
-    if (!ref?.template) return showWaiting(el, 'Add a reference photo, then start the camera.');
+    if (!ref?.usable) return showWaiting(el, 'Add a reference photo, then start the camera.');
+    if (!this.stream) ref.highlight(ref.picked ?? ref.main);
     if (!this.stream) return showWaiting(el, 'Start the camera to compare it with the reference photo.');
     if (!t) return showWaiting(el, 'Waiting for a face in the camera.');
     if (t.frames.length < this.NEEDED) return showWaiting(el, `Hold still, checking… ${t.frames.length} of ${this.NEEDED}`);
-    const score = cosine(poolFrames(t.frames), ref.template);
-    let verdict = FaceDecision.judge(score, threshold(), ref.problems.length > 0);
+    const { score, i, comparisons } = closest(ref.candidates, [{ template: poolFrames(t.frames) }]);
+    use(ref, i);
+    let verdict = FaceDecision.judge(score, threshold(), ref.problems.length > 0, [1, comparisons]);
     if ($('live-check').checked && verdict.kind === 'yes') {
       if (t.edge || t.live.length < this.NEEDED) {
         verdict = { kind: 'unsure', title: 'Move back a little', detail: 'The face matches, but it is too close to the edge of the picture to check that it is a live person.' };
@@ -347,7 +404,7 @@ const camera = {
         verdict.detail += ' Looks like a live person.';
       }
     }
-    showResult(el, { score, ...verdict });
+    showResult(el, { score, comparisons, ...verdict });
   },
 };
 
