@@ -1,16 +1,14 @@
 'use strict';
 const $ = (id) => document.getElementById(id);
 const engine = new FaceEngine();
-let onGpu = false;
+const { cosine, iou: overlap, pool } = engine.core;
 
 /* ---------- engine start-up ---------- */
-const ready = engine.start(/[#&](cpu|gpu)\b/.exec(location.hash)?.[1], (p) => { $('engine-progress').value = p; })
-  .then((target) => {
-    onGpu = target === 'gpu';
-    $('engine-progress').hidden = true;
-    $('engine-text').textContent = `Ready, offline, using the ${onGpu ? 'graphics card' : 'processor'}`;
-    document.body.dataset.engine = target;
-  });
+const ready = engine.start((p) => { $('engine-progress').value = p; }).then(() => {
+  $('engine-progress').hidden = true;
+  $('engine-text').textContent = 'Ready, works offline';
+  document.body.dataset.engine = 'ready';
+});
 ready.catch((e) => {
   $('engine').classList.add('failed');
   $('engine-progress').hidden = true;
@@ -119,15 +117,15 @@ class PhotoSlot {
       this.say('Looking for a face…');
       await ready;
       if (!current()) return;
-      const found = await engine.photo(this.name, ctx.getImageData(0, 0, this.canvas.width, this.canvas.height));
+      const found = await engine.photo(ctx.getImageData(0, 0, this.canvas.width, this.canvas.height));
       if (!current()) return;
       if (found.main < 0) throw new Error('No face found. Use a photo where the face is clearly visible.');
       this.faces = found.faces;
       this.main = found.main;
       this.opening = false;
       this.drawFaces();
+      this.prepare();
       this.pick(null);
-      await this.readFaces(version);
     } catch (e) {
       if (!current()) return;
       this.opening = false;
@@ -164,9 +162,6 @@ class PhotoSlot {
 
   /** Faces that may be compared: the one the user clicked, or all of them. */
   get candidates() { return this.picked === null ? this.faces : [this.faces[this.picked]]; }
-  get reading() { return !!this.faces && this.candidates.some((f) => !f.template); }
-  get busy() { return this.opening || this.reading; }
-  get usable() { return !!this.faces && !this.busy; }
   get problems() { return FaceDecision.problems(this.faces[this.selected].quality); }
 
   /** Fix the face by hand, or hand the choice back with null. */
@@ -183,27 +178,14 @@ class PhotoSlot {
     this.describe();
   }
 
-  /** Turn every face into a template, the clicked or most prominent one first. */
-  async readFaces(version) {
-    const { faces } = this;
-    for (;;) {
-      const next = [this.picked, this.main, ...faces.keys()].find((i) => i !== null && !faces[i].template);
-      if (next === undefined) return;
-      const template = await engine.template(this.name, next);
-      if (version !== this.version) return;
-      const wasBusy = this.busy;
-      faces[next].template = template;
-      this.describe();
-      if (wasBusy && !this.busy) this.onChange();
-    }
+  /** Start on the slow part before the other photo arrives. Errors resurface in the comparison. */
+  prepare() {
+    if (this.faces.length === 1) engine.template(this.faces[0]).catch(() => {});
+    else for (const f of this.faces) engine.sketch(f).catch(() => {});
   }
 
   describe(matched) {
     const n = this.faces.length;
-    if (this.reading) {
-      const done = this.faces.filter((f) => f.template).length;
-      return this.say(n > 1 && this.picked === null ? `Reading ${n} faces… ${done} done` : 'Reading the face…');
-    }
     const poor = this.problems.length ? `This face is ${this.problems.join(' and ')}, so the score is less reliable.` : '';
     if (n === 1) return this.say(poor || 'Face found, good quality.');
     const how = this.picked !== null ? 'Using the one you chose.'
@@ -213,32 +195,29 @@ class PhotoSlot {
   }
 }
 
-/** Most similar pair among two lists of { template }: { score, i, j, comparisons }. */
-function closest(xs, ys) {
-  let best = { score: -Infinity };
-  xs.forEach((x, i) => ys.forEach((y, j) => {
-    const score = cosine(x.template, y.template);
-    if (score > best.score) best = { score, i, j };
-  }));
-  return { ...best, comparisons: xs.length * ys.length };
-}
-
 /* ---------- two photos ---------- */
 const slots = {};
-function showPhotos() {
-  const { a, b } = slots, el = $('result-photos');
+let photoRun = 0;
+async function showPhotos() {
+  const { a, b } = slots, el = $('result-photos'), run = ++photoRun;
   if (!a || !b) return;
   delete el.dataset.score;
-  if (a.busy || b.busy) return showWaiting(el, 'Working…');
-  if (!a.usable || !b.usable) {
-    for (const s of [a, b]) if (s.usable) s.highlight(s.picked ?? s.main);
+  if (a.opening || b.opening) return showWaiting(el, 'Working…');
+  if (!a.faces || !b.faces) {
+    for (const s of [a, b]) if (s.faces) s.highlight(s.picked ?? s.main);
     return showWaiting(el, 'Add two photos to compare the faces in them.');
   }
-  const best = closest(a.candidates, b.candidates);
+  const counts = [a.candidates.length, b.candidates.length];
+  showWaiting(el, Math.max(...counts) > 1 ? `Comparing ${Math.max(...counts)} faces…` : 'Comparing…');
+  let best;
+  try { best = await engine.closest(a.candidates, b.candidates); } catch (e) {
+    if (run === photoRun) showWaiting(el, `The comparison stopped: ${e.message}`);
+    return;
+  }
+  if (run !== photoRun) return;
   use(a, best.i);
   use(b, best.j);
   const poor = a.problems.length + b.problems.length > 0;
-  const counts = [a.candidates.length, b.candidates.length];
   showResult(el, { score: best.score, comparisons: best.comparisons, ...FaceDecision.judge(best.score, threshold(), poor, counts) });
 }
 /** Show which of a slot's candidate faces was used. */
@@ -246,15 +225,17 @@ function use(slot, candidate) {
   slot.highlight(slot.picked ?? candidate);
   slot.describe(true);
 }
-function cosine(x, y) { let s = 0; for (let i = 0; i < x.length; i++) s += x[i] * y[i]; return s; }
 
 /* ---------- camera ---------- */
 const camera = {
-  WINDOW: 8, NEEDED: 4, // frames pooled, frames required before giving a verdict
+  WINDOW: 8, NEEDED: 4, // views of the face pooled, views required before giving a verdict
+  LIVE_WINDOW: 15, // frames whose liveness scores are combined
+  FRAME_MS: 66, // look for the face about 15 times a second
+  RECHECK_MS: 1000, // once enough views are pooled, recognise again only this often
   stream: null,
   session: 0,
   track: null,
-  message: '',
+  run: 0,
 
   async start(deviceId) {
     this.stop();
@@ -278,6 +259,7 @@ const camera = {
       if (session !== this.session) return;
       video.hidden = $('cam-overlay').hidden = $('cam-stop').hidden = false;
       $('cam-empty').hidden = true;
+      engine.cameraOn = true;
       this.listDevices(track.getSettings().deviceId);
       this.show();
       this.loop(session);
@@ -299,6 +281,8 @@ const camera = {
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
     this.track = null;
+    engine.cameraOn = false;
+    engine.next();
     $('video').srcObject = null;
     $('video').hidden = $('cam-overlay').hidden = $('cam-stop').hidden = $('cam-pick').hidden = true;
     $('cam-empty').hidden = false;
@@ -321,54 +305,77 @@ const camera = {
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     try { await ready; } catch { this.say('The recognition engine did not start.'); return; }
-    let mirror = false;
     while (session === this.session) {
+      const began = performance.now();
       if (video.readyState < 2 || document.hidden) { await new Promise((r) => setTimeout(r, 100)); continue; }
       const k = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
-      canvas.width = Math.round(video.videoWidth * k); canvas.height = Math.round(video.videoHeight * k);
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const size = { width: canvas.width, height: canvas.height };
-      let seen;
+      const size = { width: Math.round(video.videoWidth * k), height: Math.round(video.videoHeight * k) };
+      if (canvas.width !== size.width || canvas.height !== size.height) Object.assign(canvas, size);
+      ctx.drawImage(video, 0, 0, size.width, size.height);
       try {
-        seen = await engine.frame(ctx.getImageData(0, 0, size.width, size.height), mirror);
-      } catch (e) {
+        const seen = await engine.look(ctx.getImageData(0, 0, size.width, size.height));
         if (session !== this.session) return;
-        this.stop();
-        $('cam-message').textContent = `The check stopped: ${e.message}`;
-        return;
+        this.update(seen, size);
+      } catch (e) {
+        return this.fail(session, e);
       }
-      if (session !== this.session) return;
-      mirror = !mirror; // alternate, so pooling frames also pools the mirrored view
-      this.update(seen, size);
-      await new Promise(requestAnimationFrame);
+      await new Promise((r) => setTimeout(r, Math.max(0, this.FRAME_MS - (performance.now() - began))));
     }
   },
 
-  /** Add a frame to the current person's evidence, or start over if the person changed. */
+  fail(session, e) {
+    if (session !== this.session) return;
+    this.stop();
+    $('cam-message').textContent = `The check stopped: ${e.message}`;
+  },
+
+  newTrack(box) { return { views: [], live: [], box, missed: 0, mirror: false, checked: 0, pending: 0 }; },
+
+  /** Follow the face from frame to frame, or start over if it is somewhere else. */
   update(seen, size) {
     this.draw(seen, size);
     if (!seen.count) {
-      if (this.track && ++this.track.missed > 1) this.track = null;
+      if (this.track && ++this.track.missed > 2) { this.track = null; this.show(); }
       this.say('No face in view. Face the camera.');
-      return this.show();
+      return;
     }
+    const fresh = !this.track || overlap(this.track.box, seen.box) < 0.15;
+    if (fresh) this.track = this.newTrack(seen.box);
     const t = this.track;
-    if (!t || overlap(t.box, seen.box) < 0.15 || (t.frames.length && cosine(poolFrames(t.frames), seen.embedding) < 0.3)) {
-      this.track = { frames: [], live: [], box: seen.box, missed: 0 };
-    }
-    this.track.box = seen.box;
-    this.track.missed = 0;
-    if (seen.live !== null) keep(this.track.live, seen.live, this.WINDOW);
-    this.track.edge = seen.live === null;
+    t.box = seen.box;
+    t.missed = 0;
+    t.edge = seen.live === null;
+    if (!t.edge) keep(t.live, seen.live, this.LIVE_WINDOW);
     const problems = FaceDecision.problems(seen.quality);
     const others = seen.count > 1 ? 'Several faces in view, using the most prominent one. ' : '';
-    if (problems.length) {
-      this.say(`${others}Waiting for a better view: the face is ${problems.join(' and ')}.`);
-    } else {
-      keep(this.track.frames, seen.embedding, this.WINDOW);
-      this.say(others || 'Face in view.');
+    this.say(problems.length ? `${others}Waiting for a better view: the face is ${problems.join(' and ')}.` : others || 'Face in view.');
+    const missing = this.WINDOW - t.views.length - t.pending;
+    const due = missing > 0 ? t.pending < Math.max(1, engine.workers.length - 1)
+      : !t.pending && performance.now() - t.checked > this.RECHECK_MS;
+    if (!problems.length && due) this.recognise(t, seen, this.session);
+    if (fresh) this.show();
+  },
+
+  /** Add one more view of the tracked face to its template. */
+  async recognise(t, seen, session) {
+    t.pending++;
+    try {
+      // Alternate mirrored views, so pooling frames also pools the mirror image.
+      const view = await engine.embed(seen.crop, t.mirror = !t.mirror);
+      if (session !== this.session || t !== this.track) return;
+      if (t.views.length && cosine(pool(t.views), view) < 0.3) {
+        this.track = this.newTrack(t.box); // someone else took their place
+        return this.show();
+      }
+      keep(t.views, view, this.WINDOW);
+      t.checked = performance.now();
+      t.face = { crop: seen.crop, sketch: t.face?.sketch, template: Promise.resolve(pool(t.views)) };
+      this.show();
+    } catch (e) {
+      this.fail(session, e);
+    } finally {
+      t.pending--;
     }
-    this.show();
   },
 
   draw(seen, size) {
@@ -383,20 +390,25 @@ const camera = {
     }
   },
 
-  show() {
-    const el = $('result-camera'), ref = slots.ref, t = this.track;
-    delete el.dataset.score;
-    if (ref?.busy) return showWaiting(el, 'Working…');
-    if (!ref?.usable) return showWaiting(el, 'Add a reference photo, then start the camera.');
-    if (!this.stream) ref.highlight(ref.picked ?? ref.main);
-    if (!this.stream) return showWaiting(el, 'Start the camera to compare it with the reference photo.');
-    if (!t) return showWaiting(el, 'Waiting for a face in the camera.');
-    if (t.frames.length < this.NEEDED) return showWaiting(el, `Hold still, checking… ${t.frames.length} of ${this.NEEDED}`);
-    const { score, i, comparisons } = closest(ref.candidates, [{ template: poolFrames(t.frames) }]);
+  async show() {
+    const el = $('result-camera'), ref = slots.ref, t = this.track, run = ++this.run;
+    const wait = (text) => { delete el.dataset.score; showWaiting(el, text); };
+    if (ref?.opening) return wait('Working…');
+    if (!ref?.faces) return wait('Add a reference photo, then start the camera.');
+    if (!this.stream) {
+      ref.highlight(ref.picked ?? ref.main);
+      return wait('Start the camera to compare it with the reference photo.');
+    }
+    if (!t) return wait('Waiting for a face in the camera.');
+    if (t.views.length < this.NEEDED) return wait(`Hold still, checking… ${t.views.length} of ${this.NEEDED}`);
+    let best;
+    try { best = await engine.closest(ref.candidates, [t.face]); } catch (e) { return this.fail(this.session, e); }
+    if (run !== this.run) return;
+    const { score, i, comparisons } = best;
     use(ref, i);
     let verdict = FaceDecision.judge(score, threshold(), ref.problems.length > 0, [1, comparisons]);
     if ($('live-check').checked && verdict.kind === 'yes') {
-      if (t.edge || t.live.length < this.NEEDED) {
+      if (t.edge || !t.live.length) {
         verdict = { kind: 'unsure', title: 'Move back a little', detail: 'The face matches, but it is too close to the edge of the picture to check that it is a live person.' };
       } else if (median(t.live) < FaceDecision.liveThreshold) {
         verdict = { kind: 'unsure', title: 'May not be a live person', detail: 'The face matches, but it looks like a photo or a screen. If you are really there, face the camera in even light, away from bright windows.' };
@@ -410,7 +422,6 @@ const camera = {
 
 function keep(list, item, max) { list.push(item); if (list.length > max) list.shift(); }
 function median(list) { const s = [...list].sort((a, b) => a - b); return s[s.length >> 1]; }
-const { iou: overlap, pool: poolFrames } = FaceCoreFactory();
 
 $('cam-start').onclick = () => camera.start();
 $('cam-stop').onclick = () => { camera.stop(); $('cam-start').focus(); };
@@ -452,5 +463,5 @@ addEventListener('paste', (e) => {
   const file = [...e.clipboardData.files].find((f) => f.type.startsWith('image/'));
   if (!file) return;
   const open = $('panel-camera').hidden ? [slots.a, slots.b] : [slots.ref];
-  (open.find((s) => !s.faces && !s.busy) || open[open.length - 1]).load(file);
+  (open.find((s) => !s.faces && !s.opening) || open[open.length - 1]).load(file);
 });

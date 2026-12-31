@@ -1,47 +1,30 @@
 FaceAssets.manifest = {
-  "cpu-ort.js": {
-    "bytes": 53796,
-    "packed": 17136,
-    "parts": 1
+  "ort.js": {
+    "parts": 1,
+    "packed": 17136
   },
-  "cpu-glue.mjs": {
-    "bytes": 24738,
-    "packed": 9216,
-    "parts": 1
+  "ort-glue.mjs": {
+    "parts": 1,
+    "packed": 9216
   },
-  "cpu-ort.wasm": {
-    "bytes": 14848852,
-    "packed": 3827372,
-    "parts": 1
-  },
-  "gpu-ort.js": {
-    "bytes": 70811,
-    "packed": 21936,
-    "parts": 1
-  },
-  "gpu-glue.mjs": {
-    "bytes": 53457,
-    "packed": 19499,
-    "parts": 1
-  },
-  "gpu-ort.wasm": {
-    "bytes": 28747738,
-    "packed": 7131690,
-    "parts": 1
+  "ort.wasm": {
+    "parts": 1,
+    "packed": 3827372
   },
   "detector.onnx": {
-    "bytes": 8476626,
-    "packed": 7830841,
-    "parts": 1
+    "parts": 1,
+    "packed": 1169878
   },
   "recogniser.onnx": {
-    "bytes": 87214561,
-    "packed": 77712028,
-    "parts": 7
+    "parts": 3,
+    "packed": 33922631
+  },
+  "shortlister.onnx": {
+    "parts": 1,
+    "packed": 3054530
   },
   "liveness.onnx": {
-    "bytes": 762960,
-    "packed": 687547,
-    "parts": 1
+    "parts": 1,
+    "packed": 687549
   }
 };

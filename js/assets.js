@@ -7,7 +7,7 @@ const FaceAssets = {
   manifest: null,
   selfTest: null,
   sink: null,
-  add(name, part, base64) { this.sink(name, part, base64); },
+  add(name, part, length, text) { this.sink({ name, part, length, text }); },
 
   script(file) {
     return new Promise((resolve, reject) => {
@@ -22,20 +22,11 @@ const FaceAssets = {
     });
   },
 
-  /** Load the shared models plus the runtime for `target` ('cpu' or 'gpu'). */
-  async loadAll(target, sink, onProgress) {
+  async loadAll(sink, onProgress) {
     this.sink = sink;
-    await this.script('manifest.js');
-    await this.script('selftest.js');
-    const entries = Object.entries(this.manifest)
-      .filter(([name]) => name.startsWith(target + '-') || name.endsWith('.onnx'));
-    const total = entries.reduce((n, [, m]) => n + m.parts, 0);
+    await Promise.all([this.script('manifest.js'), this.script('selftest.js')]);
+    const files = Object.entries(this.manifest).flatMap(([name, { parts }]) => Array.from({ length: parts }, (_, i) => `${name}.${i}.js`));
     let done = 0;
-    for (const [name, m] of entries) {
-      for (let i = 0; i < m.parts; i++) {
-        await this.script(`${name}.${i}.js`);
-        onProgress(++done / total);
-      }
-    }
+    await Promise.all(files.map((f) => this.script(f).then(() => onProgress(++done / files.length))));
   },
 };

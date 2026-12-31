@@ -90,6 +90,20 @@ function FaceCoreFactory() {
     return { rgb: out, size, outside: outside / (size * size) };
   }
 
+  /** Resize to w x h, keeping the proportions; anti-aliased. */
+  function resample(img, w, h) {
+    const data = new Uint8ClampedArray(w * h * 4);
+    const size = Math.max(w, h);
+    const { rgb } = warp(img, { a: w / img.width, b: 0, tx: 0.5 * w / img.width - 0.5, ty: 0.5 * w / img.width - 0.5 }, size, true);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const s = (y * size + x) * 3, d = (y * w + x) * 4;
+        data[d] = rgb[s]; data[d + 1] = rgb[s + 1]; data[d + 2] = rgb[s + 2]; data[d + 3] = 255;
+      }
+    }
+    return { data, width: w, height: h };
+  }
+
   /** Interleaved RGB -> planar tensor data, (v - mean) / std, optionally mirrored. */
   function toPlanar(crop, mean, std, mirror) {
     const { rgb, size } = crop;
@@ -112,13 +126,56 @@ function FaceCoreFactory() {
    * long side scaled to `content` pixels. Returns the tensor data and mapping.
    */
   function letterbox(img, canvas, content) {
-    const scale = content / Math.max(img.width, img.height);
-    const m = {
-      a: scale, b: 0,
-      tx: (canvas - img.width * scale) / 2 + 0.5 * scale - 0.5,
-      ty: (canvas - img.height * scale) / 2 + 0.5 * scale - 0.5,
-    };
-    return { tensor: toPlanar(warp(img, m, canvas, false), 127.5, 128, false), canvas, m };
+    const { data, width: w, height: h } = img;
+    const scale = content / Math.max(w, h);
+    const ox = Math.round((canvas - w * scale) / 2), oy = Math.round((canvas - h * scale) / 2);
+    const m = { a: scale, b: 0, tx: ox + 0.5 * scale - 0.5, ty: oy + 0.5 * scale - 0.5 };
+    if (scale >= 1) return { tensor: toPlanar(warp(img, m, canvas, false), 127.5, 128, false), canvas, m };
+
+    // Shrinking: every source pixel is added once to the one or two output
+    // columns and rows it covers, weighted by overlap.
+    const cols = Math.max(1, Math.round(w * scale)), rows = Math.max(1, Math.round(h * scale));
+    const left = new Int32Array(w), leftShare = new Float32Array(w);
+    for (let x = 0; x < w; x++) {
+      const start = x * scale, column = Math.min(cols - 1, Math.floor(start));
+      left[x] = column;
+      leftShare[x] = column === cols - 1 ? scale : Math.min(scale, column + 1 - start);
+    }
+    const sums = new Float32Array(cols * rows * 3), weights = new Float32Array(cols * rows);
+    const line = new Float32Array((cols + 1) * 3), lineWeight = new Float32Array(cols + 1);
+    for (let y = 0; y < h; y++) {
+      line.fill(0);
+      lineWeight.fill(0);
+      for (let x = 0, p = y * w * 4; x < w; x++, p += 4) {
+        const c = left[x], k = leftShare[x], rest = scale - k;
+        const r = data[p], g = data[p + 1], b = data[p + 2];
+        line[c * 3] += r * k; line[c * 3 + 1] += g * k; line[c * 3 + 2] += b * k;
+        lineWeight[c] += k;
+        if (rest > 0) {
+          line[c * 3 + 3] += r * rest; line[c * 3 + 4] += g * rest; line[c * 3 + 5] += b * rest;
+          lineWeight[c + 1] += rest;
+        }
+      }
+      const start = y * scale, row = Math.min(rows - 1, Math.floor(start));
+      const above = row === rows - 1 ? scale : Math.min(scale, row + 1 - start);
+      for (const [r, k] of [[row, above], [row + 1, scale - above]]) {
+        if (k <= 0 || r >= rows) continue;
+        const at = r * cols;
+        for (let i = 0; i < cols * 3; i++) sums[at * 3 + i] += line[i] * k;
+        for (let i = 0; i < cols; i++) weights[at + i] += lineWeight[i] * k;
+      }
+    }
+    const plane = canvas * canvas;
+    const tensor = new Float32Array(plane * 3).fill(-127.5 / 128);
+    for (let y = 0; y < rows; y++) {
+      for (let x = 0; x < cols; x++) {
+        const from = y * cols + x, to = (y + oy) * canvas + x + ox, k = 1 / weights[from];
+        tensor[to] = (sums[from * 3] * k - 127.5) / 128;
+        tensor[to + plane] = (sums[from * 3 + 1] * k - 127.5) / 128;
+        tensor[to + 2 * plane] = (sums[from * 3 + 2] * k - 127.5) / 128;
+      }
+    }
+    return { tensor, canvas, m };
   }
 
   /** Decode the nine SCRFD outputs (3 score, 3 box, 3 landmark maps). */
@@ -235,7 +292,7 @@ function FaceCoreFactory() {
   }
 
   return {
-    similarity, warp, toPlanar, letterbox, decodeDetections, iou, nms, mainFace, area,
+    similarity, warp, resample, toPlanar, letterbox, decodeDetections, iou, nms, mainFace, area,
     normalise, pool, cosine, alignForRecognition, alignForLiveness, assess,
   };
 }
