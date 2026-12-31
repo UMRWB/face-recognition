@@ -4,11 +4,11 @@ Checks whether two faces are the same person: two photos, or a photo and the liv
 
 ## Use it
 
-1. Download the whole folder, including `assets/` (about 125 MB, mostly the recognition models).
+1. Download the whole folder, including `assets/` (about 46 MB, mostly the recognition models).
 2. Double-click `index.html`. Use a current version of Chrome or Edge.
 3. Wait a few seconds for "Ready", then add your photos or start the camera.
 
-If a photo has several faces, the app compares them all and uses the most similar one; click a face to choose it yourself. If both photos have several, it finds the closest pair. A crowd takes longer: roughly half a second per face without a graphics card. The browser asks for permission each time you use the camera.
+If a photo has several faces, the app compares them all and uses the most similar one; click a face to choose it yourself. If both photos have several, it finds the closest pair. A crowd of 60 takes about three seconds. The browser asks for permission each time you use the camera.
 
 ## Privacy
 
@@ -17,27 +17,30 @@ If a photo has several faces, the app compares them all and uses the most simila
 
 ## How it decides
 
-1. **Find the face**: SCRFD-10GF detector, which also locates the eyes, nose and mouth.
-2. **Line it up**: rotate and scale the face to a standard position.
-3. **Describe it**: an ArcFace ResNet-50 trained on WebFace600K turns the face, and its mirror image, into 512 numbers.
-4. **Compare**: the cosine similarity of the two descriptions is the score, shown out of 100. It is not a percentage chance.
+1. **Find the faces**: the SCRFD-500M detector, which also locates the eyes, nose and mouth.
+2. **Line them up**: rotate and scale each face to a standard position.
+3. **Shortlist, in group photos**: a small, fast model (MobileFaceNet) picks the five most promising pairs.
+4. **Describe the face**: an ArcFace ResNet-50 trained on WebFace600K turns the face, and its mirror image, into 512 numbers.
+5. **Compare**: the cosine similarity of the two descriptions is the score, shown out of 100. It is not a percentage chance.
 
-With the camera, up to eight recent frames are combined, and blurry, dark or turned-away frames are skipped. A liveness model also checks that the camera sees a person rather than a printed photo or a screen.
+With the camera, the face is followed about 13 times a second and up to eight views of it are combined, skipping blurry, dark or turned-away ones. After that it is recognised again once a second, to save power. A liveness model also checks that the camera sees a person rather than a printed photo or a screen.
 
-It uses the graphics card (WebGPU) when there is one and the processor otherwise. At start-up it runs a known input through the models and refuses to use a graphics card that gives wrong answers.
+Everything runs on the processor, using up to four cores. At start-up a known input is run through the models, and the app refuses to start if the answers are wrong.
 
 ## Accuracy
 
 Measured with this app's own code and model files on [LFW](http://vis-www.cs.umass.edu/lfw/), the standard benchmark of news photos:
 
-- **99.85%** correct on the official 6,000-pair test (the model's authors report 99.83%). A face was found in all 7,701 photos.
+- **99.82%** correct on the official 6,000-pair test (the model's authors report 99.83%). A face was found in all 7,701 photos.
+- With one photo of each pair ruined on purpose (a quarter of the resolution, plus noise), 0.6% of same-person pairs were missed when 1 in 10,000 different-person pairs was let through.
+- In a simulated crowd of 100, the shortlist included the right face 99.8% of the time.
 - The settings, using every possible pair of those photos (29.6 million of different people, 8,101 of the same person):
 
 | Strictness | Match from | Different people wrongly matched | Same person not matched |
 | --- | --- | --- | --- |
 | Lenient | 25 | about 1 in 7,000 pairs | 0.2% |
 | Balanced (default) | 32 | about 1 in 110,000 pairs | 0.4% |
-| Strict | 42 | about 1 in 760,000 pairs | 1.2% |
+| Strict | 42 | about 1 in 740,000 pairs | 1.1% |
 
 These are the odds for one comparison. Searching a photo of 20 people gives chance 20 tries, so false matches become about 20 times likelier; the "1 in N" line in the app allows for this. Use Strict for large groups.
 
@@ -62,10 +65,10 @@ Expect worse results with blurry, very small, side-on or decades-old photos. Fal
 | Path | What it does |
 | --- | --- |
 | `js/core.js` | Alignment, detector decoding and scoring; pure functions |
-| `js/engine.js` | Runs the models in a Web Worker |
+| `js/engine.js` | Runs the models in Web Workers and shares out the work |
 | `js/decision.js` | Thresholds, verdicts and photo-quality rules |
 | `js/app.js` | The page |
 | `assets/` | Models and runtime, packed as scripts because `file://` pages cannot `fetch` |
 | `tools/` | Development only: rebuilds `assets/` and reruns the accuracy test |
 
-To rebuild the assets, download `buffalo_l.zip` and `liveness.onnx` from InsightFace's GitHub releases and run `tools/shrink-models.py`, `tools/pack-assets.js` and `tools/make-selftest.js`. Each file explains its arguments.
+To rebuild the assets, download `buffalo_l.zip`, `cheetah_s.zip` and `liveness.onnx` from InsightFace's GitHub releases and run `tools/shrink-models.py`, `tools/pack-assets.js` and `tools/make-selftest.js`. Each file explains its arguments.

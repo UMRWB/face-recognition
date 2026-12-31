@@ -16,10 +16,12 @@ for (let s = 0; s < +shards; s++) {
   const buf = fs.readFileSync(`${prefix}.${s}.bin`);
   const all = new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length));
   let k = 0;
+  // Two views per model; with several models, only the first is scored.
+  const step = all.length / index.filter((r) => r.found).length;
   for (const row of index) {
     if (!row.found) { missing++; continue; }
     const a = core.normalise(all.subarray(k, k + DIM)), b = core.normalise(all.subarray(k + DIM, k + 2 * DIM));
-    k += 2 * DIM;
+    k += step;
     plain.set(row.name, a); pooled.set(row.name, core.pool([a, b]));
     quality.push(row);
   }

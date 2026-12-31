@@ -2,7 +2,10 @@
  * Development only. Runs the app's own js/core.js over the images named in the
  * LFW pairs file and stores one embedding per image, model and mirror state.
  *
- *   node tools/lfw-embed.js <lfw dir> <pairs.txt> <detector.onnx> <out prefix> <shard>/<shards> <limit|0> <recogniser.onnx>...
+ * With DEGRADE=1 every photo is first ruined on purpose: a quarter of the
+ * resolution (eyes about 10 pixels apart) plus noise.
+ *
+ *   [DEGRADE=1] node tools/lfw-embed.js <lfw dir> <pairs.txt> <detector.onnx> <out prefix> <shard>/<shards> <limit|0> <recogniser.onnx>...
  *
  * Needs: npm i onnxruntime-node jpeg-js
  */
@@ -28,6 +31,19 @@ function imageList() {
   return [...names].sort();
 }
 
+/** Shrink 4x, enlarge again and add repeatable noise. */
+function degrade(img) {
+  const f = 4, w = img.width / f | 0, h = img.height / f | 0;
+  const small = core.resample(img, w, h), big = core.resample(small, img.width, img.height);
+  let seed = 7;
+  for (let i = 0; i < big.data.length; i++) {
+    if (i % 4 === 3) continue;
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    big.data[i] += (seed / 2147483648 - 0.5) * 24;
+  }
+  return big;
+}
+
 (async () => {
   const opts = { intraOpNumThreads: 1, interOpNumThreads: 1, logSeverityLevel: 3 };
   const det = await ort.InferenceSession.create(detPath, opts);
@@ -39,7 +55,8 @@ function imageList() {
   const index = [], vectors = [];
   const started = Date.now();
   for (const name of names) {
-    const img = jpeg.decode(fs.readFileSync(path.join(dir, name + '.jpg')), { useTArray: true });
+    const photo = jpeg.decode(fs.readFileSync(path.join(dir, name + '.jpg')), { useTArray: true });
+    const img = process.env.DEGRADE ? degrade(photo) : photo;
     const candidates = [];
     for (const [canvas, content] of [[320, 320], [256, 192]]) {
       const box = core.letterbox(img, canvas, content);

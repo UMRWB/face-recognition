@@ -16,7 +16,7 @@ const FaceDecision = {
   // [score, share of 29.6 million different-person LFW pairs scoring at least that].
   // It stops at 0.35: above that, the few remaining pairs are mostly one person
   // listed under two names, so the data cannot support a rarer claim.
-  falseMatch: [[0.10, 5.18e-2], [0.15, 8.56e-3], [0.20, 1.16e-3], [0.25, 1.45e-4], [0.30, 1.90e-5], [0.35, 3.04e-6]],
+  falseMatch: [[0.10, 5.26e-2], [0.15, 8.75e-3], [0.20, 1.19e-3], [0.25, 1.49e-4], [0.30, 1.92e-5], [0.35, 3.00e-6]],
 
   /** `counts`: how many faces were considered on each side; the best pair gave the score. */
   judge(score, threshold, poorPhoto, counts = [1, 1]) {
