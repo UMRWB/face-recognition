@@ -49,7 +49,7 @@ function showResult(el, { kind, title, detail, score, comparisons }) {
 }
 
 /* ---------- photo slots ---------- */
-const PHOTO_LIMIT = 1920;
+const PHOTO_LIMIT = 12e6; // pixels; enough for the small faces in a large group photo
 
 class PhotoSlot {
   constructor(el, onChange) {
@@ -84,6 +84,8 @@ class PhotoSlot {
 
   clear() {
     this.version++;
+    engine.forget(this.image, this.faces);
+    this.image = null;
     this.faces = null; this.picked = null; this.opening = false;
     this.canvas.hidden = true; this.canvas.width = this.canvas.height = 1;
     this.facesEl.replaceChildren();
@@ -104,7 +106,7 @@ class PhotoSlot {
         throw new Error('This file could not be opened as an image. Try a JPG, PNG or WebP.');
       }
       if (!current()) return;
-      const k = Math.min(1, PHOTO_LIMIT / Math.max(bitmap.width, bitmap.height));
+      const k = Math.min(1, Math.sqrt(PHOTO_LIMIT / (bitmap.width * bitmap.height)), 16000 / Math.max(bitmap.width, bitmap.height));
       this.canvas.width = Math.max(1, Math.round(bitmap.width * k));
       this.canvas.height = Math.max(1, Math.round(bitmap.height * k));
       const ctx = this.canvas.getContext('2d', { willReadFrequently: true });
@@ -117,8 +119,10 @@ class PhotoSlot {
       this.say('Looking for a face…');
       await ready;
       if (!current()) return;
-      const found = await engine.photo(ctx.getImageData(0, 0, this.canvas.width, this.canvas.height));
+      this.image = ctx.getImageData(0, 0, this.canvas.width, this.canvas.height);
+      const found = await engine.photo(this.image);
       if (!current()) return;
+      this.image = null;
       if (found.main < 0) throw new Error('No face found. Use a photo where the face is clearly visible.');
       this.faces = found.faces;
       this.main = found.main;
@@ -217,9 +221,17 @@ async function showPhotos() {
   if (run !== photoRun) return;
   use(a, best.i);
   use(b, best.j);
-  const poor = a.problems.length + b.problems.length > 0;
-  showResult(el, { score: best.score, comparisons: best.comparisons, ...FaceDecision.judge(best.score, threshold(), poor, counts) });
+  showResult(el, { score: best.score, comparisons: best.comparisons, ...verdictFor(best, counts, [a.faces[a.selected], b.faces[b.selected]]) });
 }
+function verdictFor({ score, unreadable }, counts, faces) {
+  const doubtful = faces.some((f) => FaceDecision.problems(f.quality).length);
+  return FaceDecision.judge(score, threshold(), {
+    counts, unreadable,
+    poor: faces.map((f) => f.quality.poor),
+    caution: doubtful ? ' Photo quality is limited, so try a clearer one to be sure.' : '',
+  });
+}
+
 /** Show which of a slot's candidate faces was used. */
 function use(slot, candidate) {
   slot.highlight(slot.picked ?? candidate);
@@ -369,7 +381,7 @@ const camera = {
       }
       keep(t.views, view, this.WINDOW);
       t.checked = performance.now();
-      t.face = { crop: seen.crop, sketch: t.face?.sketch, template: Promise.resolve(pool(t.views)) };
+      t.face = { crop: seen.crop, quality: seen.quality, sketch: t.face?.sketch, template: Promise.resolve(pool(t.views)) };
       this.show();
     } catch (e) {
       this.fail(session, e);
@@ -406,7 +418,7 @@ const camera = {
     if (run !== this.run) return;
     const { score, i, comparisons } = best;
     use(ref, i);
-    let verdict = FaceDecision.judge(score, threshold(), ref.problems.length > 0, [1, comparisons]);
+    let verdict = verdictFor(best, [1, comparisons], [t.face, ref.faces[ref.selected]]);
     if ($('live-check').checked && verdict.kind === 'yes') {
       if (t.edge || !t.live.length) {
         verdict = { kind: 'unsure', title: 'Move back a little', detail: 'The face matches, but it is too close to the edge of the picture to check that it is a live person.' };

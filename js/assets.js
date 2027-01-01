@@ -5,9 +5,13 @@
  */
 const FaceAssets = {
   manifest: null,
-  selfTest: null,
+  calibration: null,
   sink: null,
-  add(name, part, length, text) { this.sink({ name, part, length, text }); },
+  arrived: new Set(),
+  add(name, part, length, text) {
+    this.arrived.add(`${name}.${part}.js`);
+    this.sink({ name, part, length, text });
+  },
 
   script(file) {
     return new Promise((resolve, reject) => {
@@ -24,9 +28,14 @@ const FaceAssets = {
 
   async loadAll(sink, onProgress) {
     this.sink = sink;
-    await Promise.all([this.script('manifest.js'), this.script('selftest.js')]);
+    await Promise.all([this.script('manifest.js'), this.script('calibration.js')]);
     const files = Object.entries(this.manifest).flatMap(([name, { parts }]) => Array.from({ length: parts }, (_, i) => `${name}.${i}.js`));
     let done = 0;
-    await Promise.all(files.map((f) => this.script(f).then(() => onProgress(++done / files.length))));
+    this.arrived.clear();
+    await Promise.all(files.map(async (f) => {
+      await this.script(f);
+      if (!this.arrived.has(f)) throw new Error(`The file assets/${f} is damaged. Download the app again.`);
+      onProgress(++done / files.length);
+    }));
   },
 };

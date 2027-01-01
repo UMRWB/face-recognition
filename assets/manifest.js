@@ -17,7 +17,7 @@ FaceAssets.manifest = {
   },
   "recogniser.onnx": {
     "parts": 3,
-    "packed": 33922631
+    "packed": 33922589
   },
   "shortlister.onnx": {
     "parts": 1,

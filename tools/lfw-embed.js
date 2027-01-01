@@ -57,14 +57,10 @@ function degrade(img) {
   for (const name of names) {
     const photo = jpeg.decode(fs.readFileSync(path.join(dir, name + '.jpg')), { useTArray: true });
     const img = process.env.DEGRADE ? degrade(photo) : photo;
-    const candidates = [];
-    for (const [canvas, content] of [[320, 320], [256, 192]]) {
-      const box = core.letterbox(img, canvas, content);
-      const r = await det.run({ [det.inputNames[0]]: new ort.Tensor('float32', box.tensor, [1, 3, canvas, canvas]) });
-      candidates.push(...core.decodeDetections(det.outputNames.map((n) => r[n].data), box, 0.5));
-      if (candidates.length) break;
-    }
-    const faces = core.nms(candidates, 0.4);
+    const faces = await core.findFaces(img, async (tensor, size) => {
+      const r = await det.run({ [det.inputNames[0]]: new ort.Tensor('float32', tensor, [1, 3, size, size]) });
+      return det.outputNames.map((n) => r[n].data);
+    });
     const main = core.mainFace(faces, img.width, img.height);
     if (main < 0) { index.push({ name, found: false }); continue; }
     const crop = core.alignForRecognition(img, faces[main].landmarks);

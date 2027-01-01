@@ -13,6 +13,9 @@ function FaceWorkerMain(core) {
   const models = {};
   let ort;
 
+  /** Give back the memory of a large array now; idle workers are slow to clean up. */
+  const release = ({ buffer }) => { if (buffer.byteLength && buffer.transfer) buffer.transfer(0); };
+
   /** Undo encode() in tools/pack-assets.js: 15 bits per character. */
   function decode(text, length) {
     const out = new Uint8Array(length);
@@ -46,38 +49,19 @@ function FaceWorkerMain(core) {
     }
   }
 
-  /** Try each detector scale in turn until one finds a face. */
-  async function detect(image, scales) {
-    for (const [canvas, content] of scales) {
-      const box = core.letterbox(image, canvas, content);
-      const outputs = await run('detector', box.tensor, [1, 3, canvas, canvas]);
-      const faces = core.nms(core.decodeDetections(outputs, box, 0.5), 0.4);
-      if (faces.length) return faces;
-    }
-    return [];
-  }
-
-  // [detector input size, size of the image within it]. Tight close-ups are only
-  // found when shrunk with room around them; tiny faces need the largest input.
-  const PHOTO_SCALES = [[640, 640], [320, 192], [1280, 1280]];
-  const CAMERA_SCALES = [[320, 320], [640, 640], [320, 192]];
-
-  /** Every face in a photo. Group shots get a second, finer look for small faces. */
-  async function detectAll(image) {
-    const faces = await detect(image, PHOTO_SCALES);
-    const long = Math.max(image.width, image.height);
-    const biggest = Math.max(0, ...faces.map((f) => f.box[3] - f.box[1]));
-    if (!faces.length || long <= 640 || (faces.length === 1 && biggest > long * 0.2)) return faces;
-    return core.nms([...faces, ...await detect(image, [[1280, 1280]])], 0.4);
-  }
+  const detector = (tensor, size) => run('detector', tensor, [1, 3, size, size]);
 
   const handlers = {
     async unpack() {
       const files = {};
       for (const name of Object.keys(packed)) {
-        const stream = new Blob(packed[name]).stream().pipeThrough(new DecompressionStream('gzip'));
+        const blob = new Blob(packed[name]);
+        packed[name].forEach(release);
+        const stream = blob.stream().pipeThrough(new DecompressionStream('gzip'));
         delete packed[name];
-        files[name] = new Uint8Array(await new Response(stream).arrayBuffer());
+        try { files[name] = new Uint8Array(await new Response(stream).arrayBuffer()); } catch {
+          throw new Error(`The file assets/${name} is damaged. Download the app again.`);
+        }
       }
       return files;
     },
@@ -94,14 +78,15 @@ function FaceWorkerMain(core) {
         models[name] = await ort.InferenceSession.create(files[`${name}.onnx`], {
           executionProviders: ['wasm'], graphOptimizationLevel: 'all', logSeverityLevel: 3,
         });
-        delete files[`${name}.onnx`];
+        release(files[`${name}.onnx`]);
       }
+      for (const bytes of Object.values(files)) release(bytes);
       if (expected) await selfTest(expected);
     },
 
     async photo({ image }) {
       const faces = [];
-      for (const f of await detectAll(image)) {
+      for (const f of await core.findFaces(image, detector)) {
         const crop = core.alignForRecognition(image, f.landmarks);
         if (crop) faces.push({ ...f, crop, quality: core.assess(f, crop) });
       }
@@ -110,15 +95,13 @@ function FaceWorkerMain(core) {
 
     /** One camera frame: the most prominent face and whether it looks live. */
     async look({ image }) {
-      const faces = await detect(image, CAMERA_SCALES);
-      const main = core.mainFace(faces, image.width, image.height);
-      if (main < 0) return { count: 0 };
-      const face = faces[main];
+      const { count, face } = await core.findOne(image, detector);
+      if (!face) return { count: 0 };
       const crop = core.alignForRecognition(image, face.landmarks);
       const wide = core.alignForLiveness(image, face.landmarks);
       if (!crop || !wide) return { count: 0 };
       const live = wide.outside > 0.3 ? null : (await run('liveness', core.toPlanar(wide, 0, 255, false), [1, 3, 80, 80]))[0][0];
-      return { ...face, count: faces.length, crop, live, quality: core.assess(face, crop) };
+      return { ...face, count, crop, live, quality: core.assess(face, crop) };
     },
 
     async embed({ model, crop, mirror }) {
@@ -139,28 +122,40 @@ function FaceWorkerMain(core) {
   };
 }
 
-/** One worker doing one job at a time. */
+/** One worker doing one job at a time. Gives up on a job that takes far too long. */
 class FaceWorker {
   constructor(source) {
     this.worker = new Worker(source);
     this.job = null;
     this.worker.onmessage = ({ data }) => this.finish(data);
-    this.worker.onerror = (e) => { if (this.job) this.finish({ error: e.message || 'The recognition engine stopped unexpectedly.' }); };
+    this.worker.onerror = (e) => this.fail(e.message || 'The recognition engine stopped unexpectedly.');
   }
 
   finish({ value, error }) {
-    const { resolve, reject } = this.job;
+    if (!this.job) return;
+    const { resolve, reject, timer } = this.job;
+    clearTimeout(timer);
     this.job = null;
-    if (error !== undefined) reject(new Error(error)); else resolve(value);
+    if (error !== undefined) reject(error instanceof Error ? error : new Error(error)); else resolve(value);
+  }
+
+  /** The worker itself is unusable, as opposed to one job having failed. */
+  fail(message) {
+    this.dead = true;
+    this.worker.terminate();
+    this.finish({ error: Object.assign(new Error(message), { workerLost: true }) });
   }
 
   call(type, payload, transfer) {
     return new Promise((resolve, reject) => {
-      this.job = { resolve, reject };
+      const timer = setTimeout(() => this.fail('The recognition engine stopped responding.'), FaceWorker.LIMITS[type] || 20000);
+      this.job = { resolve, reject, timer };
       this.worker.postMessage({ type, ...payload }, transfer || []);
     });
   }
 }
+// Milliseconds; many times what a slow computer needs.
+FaceWorker.LIMITS = { unpack: 120000, start: 120000, photo: 30000 };
 
 class FaceEngine {
   constructor() {
@@ -169,24 +164,27 @@ class FaceEngine {
     this.queue = [];
   }
 
-  /** Helpers cost about 150 MB of memory each, so stay modest. */
+  /** Helpers cost about 200 MB of memory each, so stay modest. */
   static helperCount() {
     const cores = navigator.hardwareConcurrency || 1, memory = navigator.deviceMemory || 4;
     return Math.max(0, Math.min(3, cores - 1, memory >= 8 ? 3 : memory >= 4 ? 2 : 0));
   }
 
   /** Resolves once faces can be compared; helpers join shortly after. */
-  async start(onProgress) {
-    const source = URL.createObjectURL(new Blob([`(${FaceWorkerMain})((${FaceCoreFactory})());`], { type: 'text/javascript' }));
-    const first = new FaceWorker(source);
+  async start(onProgress = () => {}) {
+    this.source ??= URL.createObjectURL(new Blob([`(${FaceWorkerMain})((${FaceCoreFactory})());`], { type: 'text/javascript' }));
+    const first = new FaceWorker(this.source);
     await FaceAssets.loadAll((part) => first.worker.postMessage({ type: 'asset', ...part }), onProgress);
     const files = await first.call('unpack');
+    const { answers, unreadable } = FaceAssets.calibration;
+    this.unreadable = unreadable;
     const recognition = ['recogniser', 'shortlister'];
-    await first.call('start', { files, names: ['detector', 'liveness', ...recognition], expected: FaceAssets.selfTest });
-    this.workers.push(first);
+    await first.call('start', { files, names: ['detector', 'liveness', ...recognition], expected: answers });
+    this.workers.unshift(first);
     this.next();
-    this.helpers = Promise.all(Array.from({ length: FaceEngine.helperCount() }, async () => {
-      const helper = new FaceWorker(source);
+    const wanted = FaceEngine.helperCount() + 1 - this.workers.length;
+    this.helpers = Promise.all(Array.from({ length: Math.max(0, wanted) }, async () => {
+      const helper = new FaceWorker(this.source);
       try {
         await helper.call('start', { files, names: recognition });
         this.workers.push(helper);
@@ -195,37 +193,75 @@ class FaceEngine {
         helper.worker.terminate(); // e.g. not enough memory; carry on with fewer
         console.warn('Helper not started:', e.message);
       }
-    }));
+    })).then(() => { for (const { buffer } of Object.values(files)) if (buffer.byteLength && buffer.transfer) buffer.transfer(0); });
   }
 
-  run(type, payload, transfer) {
+  run(type, payload) {
     return new Promise((resolve, reject) => {
-      this.queue.push({ type, payload, transfer, resolve, reject });
+      this.queue.push({ type, payload, resolve, reject, tries: 0 });
       this.next();
     });
   }
 
   /** Hand waiting jobs to idle workers; only the first worker can find faces. */
   next() {
+    if (this.restarting) return;
     const [first, ...helpers] = this.workers;
     for (const w of [...helpers, first]) {
       if (!w || w.job) continue;
       // The first worker leaves recognition to the helpers while the camera needs it.
       const i = this.queue.findIndex((j) => (j.type !== 'embed' ? w === first : w !== first || !helpers.length || !this.cameraOn));
       if (i < 0) continue;
-      const [{ type, payload, transfer, resolve, reject }] = this.queue.splice(i, 1);
-      w.call(type, payload, transfer).then(resolve, reject).finally(() => this.next());
+      const [job] = this.queue.splice(i, 1);
+      w.call(job.type, job.payload).then(job.resolve, (e) => {
+        if (!e.workerLost) return job.reject(e);
+        this.replace(w);
+        // Try once more elsewhere, unless this job may be what broke the worker.
+        if (job.tries++) job.reject(e); else this.queue.unshift(job);
+      }).finally(() => this.next());
     }
   }
 
-  photo(image) { return this.run('photo', { image }, [image.data.buffer]); }
-  look(image) { return this.run('look', { image }, [image.data.buffer]); }
+  /** Carry on without a lost helper; without the first worker, start a new one. */
+  replace(lost) {
+    const wasFirst = lost === this.workers[0];
+    this.workers = this.workers.filter((w) => w !== lost);
+    if (!wasFirst) return;
+    console.warn('Restarting the recognition engine.');
+    this.restarting = true;
+    this.start().then(() => { this.restarting = false; this.next(); }, (e) => {
+      this.restarting = false;
+      for (const job of this.queue.splice(0)) job.reject(e);
+    });
+  }
+
+  /** Drop waiting work for a photo that was removed. */
+  forget(image, faces) {
+    const crops = new Set((faces || []).map((f) => f.crop));
+    this.queue = this.queue.filter((j) => {
+      const unwanted = j.type === 'photo' ? j.payload.image === image : crops.has(j.payload.crop);
+      if (unwanted) j.reject(new Error('No longer needed.'));
+      return !unwanted;
+    });
+  }
+
+  photo(image) { return this.run('photo', { image }); }
+  look(image) { return this.run('look', { image }); }
   embed(crop, mirror) { return this.run('embed', { model: 'recogniser', crop, mirror }); }
 
   /** Full-accuracy template of a face from photo(): the face and its mirror image, pooled. */
   template(face) {
     face.template ??= Promise.all([this.embed(face.crop, false), this.embed(face.crop, true)]).then(this.core.pool);
     return face.template;
+  }
+
+  /**
+   * True if the recogniser could not make sense of a face. Such faces gather
+   * around a few points and so resemble each other, whoever they are; see
+   * Deng et al., "Harnessing Unrecognizable Faces", WACV 2023.
+   */
+  isUnreadable(template) {
+    return this.unreadable.some((centre) => this.core.cosine(centre, template) > 0.25);
   }
 
   /** Quick template from the small model, good enough to shortlist. */
@@ -235,7 +271,8 @@ class FaceEngine {
   }
 
   /**
-   * Most similar pair between two lists of faces: { score, i, j, comparisons }.
+   * Most similar pair between two lists of faces: { score, i, j, comparisons, unreadable }.
+   * Faces the recogniser cannot read are only used when there is nothing else.
    * With many pairs, the small model picks a shortlist for the accurate one.
    */
   async closest(xs, ys) {
@@ -244,14 +281,17 @@ class FaceEngine {
     const comparisons = pairs.length;
     if (comparisons > FaceEngine.SHORTLIST) {
       const [a, b] = await Promise.all([xs, ys].map((list) => Promise.all(list.map((f) => this.sketch(f)))));
-      for (const p of pairs) p.score = cosine(a[p.i], b[p.j]);
+      // Two poor faces resemble each other by accident; do not let them crowd out the others.
+      for (const p of pairs) p.score = cosine(a[p.i], b[p.j]) - (xs[p.i].quality.poor && ys[p.j].quality.poor ? 0.15 : 0);
       pairs = pairs.sort((p, q) => q.score - p.score).slice(0, FaceEngine.SHORTLIST);
     }
     await Promise.all(pairs.map(async (p) => {
       const [x, y] = await Promise.all([this.template(xs[p.i]), this.template(ys[p.j])]);
       p.score = cosine(x, y);
+      p.unreadable = [this.isUnreadable(x), this.isUnreadable(y)];
     }));
-    return { ...pairs.reduce((p, q) => (q.score > p.score ? q : p)), comparisons };
+    const readable = pairs.filter((p) => !p.unreadable.includes(true));
+    return { ...(readable.length ? readable : pairs).reduce((p, q) => (q.score > p.score ? q : p)), comparisons };
   }
 }
 FaceEngine.SHORTLIST = 5;

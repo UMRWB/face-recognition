@@ -178,10 +178,35 @@ function FaceCoreFactory() {
     return { tensor, canvas, m };
   }
 
-  /** Decode the nine SCRFD outputs (3 score, 3 box, 3 landmark maps). */
-  function decodeDetections(outputs, box, minScore) {
+  /** Rotate a square planar tensor clockwise by `turns` quarter turns. */
+  function rotate(tensor, n, turns) {
+    if (!turns) return tensor;
+    const out = new Float32Array(tensor.length), plane = n * n;
+    for (let y = 0; y < n; y++) {
+      for (let x = 0; x < n; x++) {
+        const [u, v] = unrotate(x, y, n, turns);
+        for (let c = 0; c < 3; c++) out[c * plane + y * n + x] = tensor[c * plane + v * n + u];
+      }
+    }
+    return out;
+  }
+
+  /** Where a pixel of the rotated tensor came from. */
+  function unrotate(x, y, n, turns) {
+    return [[x, y], [y, n - 1 - x], [n - 1 - x, n - 1 - y], [n - 1 - y, x]][turns];
+  }
+
+  /**
+   * Decode the nine SCRFD outputs (3 score, 3 box, 3 landmark maps). `box` is
+   * what letterbox() returned; `turns` is how far its tensor had been rotated.
+   */
+  function decodeDetections(outputs, box, minScore, turns = 0) {
     const { canvas, m } = box;
-    const back = (x, y) => [(x - m.tx) / m.a, (y - m.ty) / m.a];
+    const back = (x, y) => {
+      const [u, v] = unrotate(x, y, canvas, turns);
+      const det = m.a * m.a + m.b * m.b;
+      return [(m.a * (u - m.tx) + m.b * (v - m.ty)) / det, (m.a * (v - m.ty) - m.b * (u - m.tx)) / det];
+    };
     const faces = [];
     STRIDES.forEach((stride, level) => {
       const scores = outputs[level], boxes = outputs[level + 3], points = outputs[level + 6];
@@ -196,7 +221,7 @@ function FaceCoreFactory() {
         for (let k = 0; k < 5; k++) {
           landmarks.push(back(cx + points[i * 10 + k * 2] * stride, cy + points[i * 10 + k * 2 + 1] * stride));
         }
-        faces.push({ box: [x1, y1, x2, y2], score: scores[i], landmarks });
+        faces.push({ box: [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)], score: scores[i], landmarks, turns });
       }
     });
     return faces;
@@ -231,6 +256,125 @@ function FaceCoreFactory() {
     return best;
   }
 
+  /** Run the detector once and return its faces. */
+  async function look(box, turns, run, gain = 1) {
+    let tensor = rotate(box.tensor, box.canvas, turns);
+    if (gain > 1) tensor = tensor.map((v) => Math.min(1, (v + 127.5 / 128) * gain - 127.5 / 128));
+    return nms(decodeDetections(await run(tensor, box.canvas), box, 0.5, turns), 0.4);
+  }
+
+  /**
+   * Decide which way up one face is by showing the detector an upright-sized
+   * close-up in all four rotations. An upside-down face that is not noticed is
+   * dangerous: the recogniser cannot read it, and such faces all look alike to it.
+   */
+  async function orient(img, face, run) {
+    const canvas = 160, [x1, y1, x2, y2] = face.box;
+    const a = 90 / Math.max(x2 - x1, y2 - y1);
+    const m = { a, b: 0, tx: canvas / 2 - a * (x1 + x2) / 2, ty: canvas / 2 - a * (y1 + y2) / 2 };
+    const box = { tensor: toPlanar(warp(img, m, canvas, false), 127.5, 128, false), canvas, m };
+    const seen = [];
+    for (let turns = 0; turns < 4; turns++) {
+      const faces = decodeDetections(await run(rotate(box.tensor, canvas, turns), canvas), box, 0.05, turns);
+      seen.push(faces.filter((f) => iou(f.box, face.box) > 0.3).sort((p, q) => q.score - p.score)[0]);
+    }
+    const score = (f) => (f ? f.score : 0);
+    const best = seen.reduce((p, q) => (score(q) > score(p) ? q : p));
+    if (!best || best.turns === face.turns || score(best) < score(seen[face.turns]) + 0.05) return face;
+    return { ...face, landmarks: best.landmarks, turns: best.turns };
+  }
+
+  /** Cut a long, narrow image (a panorama) into overlapping pieces. */
+  function tiles(img) {
+    const { data, width: w, height: h } = img;
+    const short = Math.min(w, h), long = Math.max(w, h), side = short * 2;
+    if (long <= short * 2.5 || short < 32) return [{ img, x: 0, y: 0 }];
+    const count = Math.min(30, Math.ceil((long - short * 0.5) / (side - short * 0.5)));
+    return Array.from({ length: count }, (_, i) => {
+      const at = Math.round(i * (long - side) / (count - 1));
+      const [x, y, cw, ch] = w > h ? [at, 0, side, h] : [0, at, w, side];
+      const out = new Uint8ClampedArray(cw * ch * 4);
+      for (let row = 0; row < ch; row++) out.set(data.subarray(((y + row) * w + x) * 4, ((y + row) * w + x + cw) * 4), row * cw * 4);
+      return { img: { data: out, width: cw, height: ch }, x, y };
+    });
+  }
+
+  /**
+   * Every face in a photo, whichever way up it is.
+   * `run(tensor, size)` runs the detector and returns its nine outputs.
+   */
+  async function findFaces(image, run) {
+    const all = [];
+    const pieces = tiles(image);
+    for (const { img, x, y } of pieces) {
+      const found = pieces.length > 1 ? await look(letterbox(img, 640, 640), 0, run) : await findInWhole(img, run);
+      for (const f of found) {
+        const move = (p) => [p[0] + x, p[1] + y];
+        all.push({ ...f, box: [...move(f.box), ...move(f.box.slice(2))], landmarks: f.landmarks.map(move) });
+      }
+    }
+    const faces = nms(all, 0.4);
+    // A confident detection is upright; look twice at the others.
+    const doubtful = faces.length > 8 ? 0.65 : 0.8;
+    for (let i = 0; i < faces.length; i++) if (faces[i].score < doubtful) faces[i] = await orient(image, faces[i], run);
+    return faces;
+  }
+
+  async function findInWhole(img, run) {
+    const long = Math.max(img.width, img.height);
+    const box = letterbox(img, 640, 640);
+    const value = (faces) => faces.slice(0, 5).reduce((sum, f) => sum + f.score, 0);
+    let faces = await look(box, 0, run), turns = 0;
+    if (!faces.length || faces[0].score < 0.75) {
+      for (let t = 1; t < 4; t++) {
+        const other = await look(box, t, run);
+        if (value(other) > value(faces) + 0.05) { faces = other; turns = t; }
+      }
+    }
+    // The detector places eyes and mouth best on faces of 50 to 150 pixels, so
+    // take the landmarks of bigger ones from a smaller version of the picture.
+    if (faces.some((f) => (f.box[3] - f.box[1]) * 640 / long > 180)) {
+      const smaller = await look(letterbox(img, 320, 320), turns, run);
+      faces = faces.map((f) => {
+        const twin = (f.box[3] - f.box[1]) * 640 / long > 180 && smaller.find((g) => iou(f.box, g.box) > 0.5);
+        return twin ? { ...twin, score: Math.max(twin.score, f.score) } : f;
+      });
+    }
+    // A face that fills the picture is only found with room around it.
+    if (!faces.length) {
+      const roomy = letterbox(img, 320, 192);
+      for (let t = 0; t < 4; t++) {
+        const other = await look(roomy, t, run);
+        if (value(other) > value(faces) + 0.05) faces = other;
+      }
+    }
+    // Too dark to see anything: try again with the brightness turned up.
+    if (!faces.length) {
+      let sum = 0, n = 0;
+      for (let i = 0; i < img.data.length; i += 4 * 97, n++) sum += img.data[i] + img.data[i + 1] + img.data[i + 2];
+      const mean = sum / n / 3;
+      if (mean < 40) faces = await look(box, 0, run, Math.min(20, 110 / (mean + 1)));
+    }
+    // Group photos, and photos where nothing was found, get a finer look for small faces.
+    const biggest = Math.max(0, ...faces.map((f) => Math.max(f.box[2] - f.box[0], f.box[3] - f.box[1])));
+    if (long > 640 && (faces.length !== 1 || biggest < long * 0.2)) {
+      faces = nms([...faces, ...await look(letterbox(img, 1280, 1280), turns, run)], 0.4);
+    }
+    return faces;
+  }
+
+  /** The most prominent face in a camera frame, quickly. Returns { face, count }. */
+  async function findOne(img, run) {
+    for (const [canvas, content] of [[320, 320], [640, 640], [320, 192]]) {
+      const faces = await look(letterbox(img, canvas, content), 0, run);
+      const main = mainFace(faces, img.width, img.height);
+      if (main < 0) continue;
+      const face = faces[main];
+      return { count: faces.length, face: face.score < 0.7 ? await orient(img, face, run) : face };
+    }
+    return { count: 0 };
+  }
+
   function normalise(v) {
     let s = 0;
     for (let i = 0; i < v.length; i++) s += v[i] * v[i];
@@ -251,9 +395,33 @@ function FaceCoreFactory() {
     return s;
   }
 
+  /** Mean and spread of the brightness of the middle of a face crop. */
+  function tone({ rgb, size }) {
+    let sum = 0, squares = 0, n = 0, white = 0;
+    for (let y = size * 0.2 | 0; y < size * 0.95; y++) {
+      for (let x = size * 0.2 | 0; x < size * 0.8; x++, n++) {
+        const i = (y * size + x) * 3;
+        const g = 0.299 * rgb[i] + 0.587 * rgb[i + 1] + 0.114 * rgb[i + 2];
+        sum += g; squares += g * g;
+        if (g > 250) white++;
+      }
+    }
+    return { mean: sum / n, spread: Math.sqrt(Math.max(0, squares / n - (sum / n) ** 2)), white: white / n };
+  }
+
+  /** Stretch the contrast of very dark or washed-out faces; leave normal ones alone. */
+  function evenOut(crop) {
+    crop.tone = tone(crop);
+    const { mean, spread } = crop.tone;
+    if (spread >= 20 || spread < 0.5) return crop;
+    const gain = 45 / spread;
+    crop.rgb = crop.rgb.map((v) => Math.max(0, Math.min(255, (v - mean) * gain + 120)));
+    return crop;
+  }
+
   const alignForRecognition = (img, landmarks) => {
     const m = similarity(landmarks, ARCFACE_TEMPLATE);
-    return m && warp(img, m, 112, false);
+    return m && evenOut(warp(img, m, 112, false));
   };
   const alignForLiveness = (img, landmarks) => {
     const m = similarity(landmarks, LIVENESS_TEMPLATE);
@@ -269,30 +437,35 @@ function FaceCoreFactory() {
     const mx = (le[0] + re[0] + lm[0] + rm[0]) / 4, my = (le[1] + re[1] + lm[1] + rm[1]) / 4;
     const height = Math.hypot((lm[0] + rm[0] - le[0] - re[0]) / 2, (lm[1] + rm[1] - le[1] - re[1]) / 2);
     const turn = Math.abs((nose[0] - mx) * ux + (nose[1] - my) * uy) / (Math.max(eye, height) || 1);
-    // Sharpness (variance of the Laplacian) and brightness of the aligned face.
+    // Fine detail: variance of the Laplacian relative to the contrast, so that a
+    // dark or pale face does not count as a blurry one.
     const { rgb, size } = crop;
     const g = new Float32Array(size * size);
-    let bright = 0;
-    for (let i = 0; i < g.length; i++) {
-      g[i] = 0.299 * rgb[i * 3] + 0.587 * rgb[i * 3 + 1] + 0.114 * rgb[i * 3 + 2];
-      bright += g[i];
-    }
-    let s = 0, s2 = 0, n = 0;
+    for (let i = 0; i < g.length; i++) g[i] = 0.299 * rgb[i * 3] + 0.587 * rgb[i * 3 + 1] + 0.114 * rgb[i * 3 + 2];
+    let s = 0, s2 = 0, v = 0, v2 = 0, n = 0;
     for (let y = 24; y < size - 8; y++) {
       for (let x = 24; x < size - 24; x++) {
         const i = y * size + x;
         const l = g[i - 1] + g[i + 1] + g[i - size] + g[i + size] - 4 * g[i];
-        s += l; s2 += l * l; n++;
+        s += l; s2 += l * l; v += g[i]; v2 += g[i] * g[i]; n++;
       }
     }
-    return {
-      eyeDistance: eye, turn, brightness: bright / g.length,
-      sharpness: s2 / n - (s / n) * (s / n), outside: crop.outside,
+    const spread = v2 / n - (v / n) * (v / n);
+    const q = {
+      turn, brightness: crop.tone.mean, outside: crop.outside,
+      small: eye < 20,
+      blurry: 1000 * (s2 / n - (s / n) * (s / n)) / (spread + 1) < 10,
+      glare: crop.tone.white > 0.3,
+      flat: crop.tone.spread < 4,
     };
+    // Little to recognise: two such faces can resemble each other by accident.
+    q.poor = q.small || q.blurry || q.glare || q.flat;
+    return q;
   }
 
   return {
-    similarity, warp, resample, toPlanar, letterbox, decodeDetections, iou, nms, mainFace, area,
+    similarity, warp, resample, toPlanar, letterbox, rotate, decodeDetections, iou, nms, mainFace, area,
+    findFaces, findOne, orient,
     normalise, pool, cosine, alignForRecognition, alignForLiveness, assess,
   };
 }
