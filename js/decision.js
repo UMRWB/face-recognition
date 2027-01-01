@@ -16,19 +16,31 @@ const FaceDecision = {
   // [score, share of 29.6 million different-person LFW pairs scoring at least that].
   // It stops at 0.35: above that, the few remaining pairs are mostly one person
   // listed under two names, so the data cannot support a rarer claim.
-  falseMatch: [[0.10, 5.26e-2], [0.15, 8.75e-3], [0.20, 1.19e-3], [0.25, 1.49e-4], [0.30, 1.92e-5], [0.35, 3.00e-6]],
+  falseMatch: [[0.10, 5.26e-2], [0.15, 8.74e-3], [0.20, 1.19e-3], [0.25, 1.49e-4], [0.30, 1.93e-5], [0.35, 2.97e-6]],
 
-  /** `counts`: how many faces were considered on each side; the best pair gave the score. */
-  judge(score, threshold, poorPhoto, counts = [1, 1]) {
+  /**
+   * `counts`: how many faces were considered on each side; the best pair gave the score.
+   * `poor`, `unreadable`: for each of the two faces, whether it is hard or impossible to recognise.
+   */
+  judge(score, threshold, { counts = [1, 1], poor = [false, false], unreadable = [false, false], caution = '' } = {}) {
     const faces = Math.max(...counts), both = Math.min(...counts) > 1;
-    const caution = poorPhoto ? ' Photo quality is limited, so try a clearer one to be sure.' : '';
-    if (score >= threshold) {
-      return { kind: 'yes', title: 'Same person', detail: `${faces > 1 ? both ? 'The most similar pair of faces matches.' : `The closest of ${faces} faces matches.` : 'The two faces match.'}${caution}` };
+    const advice = 'Try a sharper, front-facing photo in even light.';
+    if (unreadable.includes(true)) {
+      return { kind: 'unsure', title: 'Can’t tell', detail: `${unreadable[0] && unreadable[1] ? 'Both faces are' : 'One of the faces is'} too unclear to recognise. ${advice}` };
     }
-    if (score >= threshold - this.margin) {
-      return { kind: 'unsure', title: 'Unclear', detail: 'Too close to call. Try a sharper, front-facing photo of either person.' };
+    // Two poor photos can resemble each other by accident, so they must match better.
+    const needed = threshold + (poor[0] && poor[1] ? this.margin : 0);
+    // And with a poor photo, a low score is weaker evidence that the people differ.
+    const different = threshold - this.margin * (poor.includes(true) ? 2 : 1);
+    if (score >= needed) {
+      const text = faces === 1 ? 'The two faces match.' : both ? 'The most similar pair of faces matches.' : `The closest of ${faces} faces matches.`;
+      return { kind: 'yes', title: 'Same person', detail: text + caution };
     }
-    if (faces > 1) return { kind: 'no', title: 'No match', detail: `${both ? 'Nobody in one photo matches anyone in the other.' : `None of the ${faces} faces matches.`}${caution}` };
+    if (score >= different) {
+      const why = score >= threshold ? 'They look alike, but both photos are too poor to be sure.' : 'Too close to call.';
+      return { kind: 'unsure', title: 'Unclear', detail: `${why} ${advice}` };
+    }
+    if (faces > 1) return { kind: 'no', title: 'No match', detail: (both ? 'Nobody in one photo matches anyone in the other.' : `None of the ${faces} faces matches.`) + caution };
     return { kind: 'no', title: 'Different people', detail: `The two faces do not match.${caution}` };
   },
 
@@ -57,14 +69,14 @@ const FaceDecision = {
     return (Math.round(n / p) * p).toLocaleString('en');
   },
 
-  /** Reasons to distrust a face crop (thresholds sit outside the normal range of the benchmark photos). */
+  /** Reasons to distrust a face, in words. See assess() in js/core.js. */
   problems(q) {
     const out = [];
-    if (q.eyeDistance < 20) out.push('very small');
-    if (q.sharpness < 15) out.push('blurry');
+    if (q.small) out.push('very small');
+    if (q.blurry) out.push('blurry');
+    if (q.glare) out.push('too bright');
+    if (q.flat) out.push(q.brightness < 60 ? 'too dark' : 'washed out');
     if (q.turn > 0.33) out.push('turned to the side');
-    if (q.brightness < 45) out.push('too dark');
-    if (q.brightness > 225) out.push('too bright');
     if (q.outside > 0.12) out.push('partly outside the picture');
     return out;
   },

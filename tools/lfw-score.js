@@ -78,5 +78,4 @@ console.log(`\nAll pairs: ${nd} different-person, ${ns} same-person`);
 for (let t = 0.1; t < 0.56; t += 0.05) console.log(`  ${t.toFixed(2)}: false match ${(tail(diff, t) / nd).toExponential(2)} (${tail(diff, t)}), missed ${(100 - tail(same, t) / ns * 100).toFixed(2)}%`);
 for (const [k, { threshold: t }] of Object.entries(levels)) console.log(`  ${k} (${t}): 1 false match in ${Math.round(nd / tail(diff, t))}, missed ${(100 - tail(same, t) / ns * 100).toFixed(2)}%, official pairs missed ${official.filter(([m, v]) => m && v < t).length}, accepted ${official.filter(([m, v]) => !m && v >= t).length}`);
 console.log('highest-scoring different-person pairs:', top.sort((a, b) => b[0] - a[0]).length); top.slice(0, 25).forEach((t) => console.log('  ', t.join('  ')));
-const q = (k, p) => quality.map((r) => r[k]).sort((a, b) => a - b)[Math.floor(p * quality.length)].toFixed(2);
-for (const k of ['eyeDistance', 'turn', 'brightness', 'sharpness']) console.log(`${k}: 1% ${q(k, 0.01)}, 5% ${q(k, 0.05)}, median ${q(k, 0.5)}, 95% ${q(k, 0.95)}, 99% ${q(k, 0.99)}`);
+console.log(`flagged as poor photos: ${quality.filter((r) => r.poor).length}`);

@@ -88,11 +88,11 @@ def main(out, calibration, recogniser, shortlister, detector, liveness):
     onnx.save(model, tmp)
     quantize_static(
         tmp, path("recogniser"), Crops(calibration, model.graph.input[0].name),
-        quant_format=QuantFormat.QDQ, op_types_to_quantize=["Conv"], per_channel=True,
+        quant_format=QuantFormat.QDQ, op_types_to_quantize=["Conv", "Gemm"], per_channel=True,
         activation_type=QuantType.QUInt8, weight_type=QuantType.QInt8,
     )
     model = onnx.load(path("recogniser"))
-    compact_weights(model, 8)  # the final fully connected layer
+    compact_weights(model, 8)  # the few layers left in floating point
     save(model, recogniser, path("recogniser"))
     os.remove(tmp)
 

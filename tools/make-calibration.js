@@ -1,6 +1,9 @@
 /*
- * Development only. Records what the models must answer for the probe input used
- * by selfTest() in js/engine.js.   node tools/make-selftest.js <models dir>
+ * Development only. Writes assets/calibration.js:
+ *   answers     what the models must say for the probe input of selfTest() in js/engine.js
+ *   unreadable  where faces the recogniser cannot read end up (see tools/stress.js)
+ *
+ *   node tools/make-calibration.js <models dir> <centres.json>
  */
 const fs = require('fs');
 const path = require('path');
@@ -16,5 +19,5 @@ const core = require('../js/core.js');
     const r = await s.run({ [s.inputNames[0]]: new ort.Tensor('float32', data, [1, 3, size, size]) });
     expected[name] = { size, output, values: Array.from(core.normalise(r[s.outputNames[output]].data), (v) => +v.toFixed(4)) };
   }
-  fs.writeFileSync(path.join(__dirname, '..', 'assets', 'selftest.js'), `FaceAssets.selfTest = ${JSON.stringify(expected)};\n`);
+  fs.writeFileSync(path.join(__dirname, '..', 'assets', 'calibration.js'), `FaceAssets.calibration = ${JSON.stringify({ answers: expected, unreadable: JSON.parse(fs.readFileSync(process.argv[3])) })};\n`);
 })();
